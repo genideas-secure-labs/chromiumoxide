@@ -20,14 +20,19 @@ pin_project! {
         command: Fuse<CommandFuture<T>>,
         #[pin]
         navigation: TargetMessageFuture<ArcHttpRequest>,
+        // The caller's deadline, carried from the command into the navigation wait (pipe pages
+        // only; empty on a WebSocket page, whose behaviour is unchanged).
+        deadline: StageTwoDeadline,
     }
 }
 
 impl<T: Command> HttpFuture<T> {
-    pub fn new(sender: mpsc::Sender<TargetMessage>, command: CommandFuture<T>) -> Self {
+    pub fn new(sender: mpsc::Sender<TargetMessage>, mut command: CommandFuture<T>) -> Self {
+        let deadline = StageTwoDeadline::of(&mut command);
         Self {
             command: command.fuse(),
             navigation: TargetMessageFuture::<T>::wait_for_navigation(sender),
+            deadline,
         }
     }
 }
@@ -42,8 +47,11 @@ where
         let this = self.project();
 
         // 1. First complete command request future
-        // 2. Switch polls navigation
+        // 2. Switch polls navigation, until the command's deadline (pipe pages)
         if this.command.is_terminated() {
+            if this.deadline.expired(cx) {
+                return Poll::Ready(Err(crate::error::CdpError::Timeout));
+            }
             this.navigation.poll(cx)
         } else {
             match this.command.poll(cx) {
@@ -55,6 +63,51 @@ where
                 Poll::Pending => Poll::Pending,
             }
         }
+    }
+}
+
+/// The deadline of a pipe page's call, kept for the navigation wait that follows its command
+/// (#1914 gap 2): the same absolute deadline, on the connection's clock, never a fresh budget.
+#[cfg(feature = "pipe-transport")]
+struct StageTwoDeadline {
+    shared: Option<crate::handler::commandfuture::SharedLifecycle>,
+    sleep: Option<crate::cmd::lifecycle::Sleep>,
+}
+
+#[cfg(feature = "pipe-transport")]
+impl StageTwoDeadline {
+    fn of<T: Command>(command: &mut CommandFuture<T>) -> Self {
+        Self {
+            shared: command.share_lifecycle(),
+            sleep: None,
+        }
+    }
+
+    /// Whether the deadline has passed; arms a wake for it otherwise.
+    fn expired(&mut self, cx: &mut Context<'_>) -> bool {
+        let Some((clock, lifecycle)) = self.shared.as_ref().and_then(|s| s.get()) else {
+            return false;
+        };
+        let sleep = self
+            .sleep
+            .get_or_insert_with(|| clock.sleep_until(lifecycle.deadline()));
+        let woke = sleep.as_mut().poll(cx).is_ready();
+        woke || lifecycle.is_expired(clock.now())
+    }
+}
+
+/// Without the pipe transport there is no deadline to carry: the WebSocket path is unchanged.
+#[cfg(not(feature = "pipe-transport"))]
+struct StageTwoDeadline;
+
+#[cfg(not(feature = "pipe-transport"))]
+impl StageTwoDeadline {
+    fn of<T: Command>(_command: &mut CommandFuture<T>) -> Self {
+        Self
+    }
+
+    fn expired(&mut self, _cx: &mut Context<'_>) -> bool {
+        false
     }
 }
 
