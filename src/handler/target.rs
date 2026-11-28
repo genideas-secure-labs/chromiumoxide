@@ -417,7 +417,7 @@ impl Target {
     /// all (codex R9, R10): its session stays, and a `reattach_target` that
     /// waited for a replacement gets it, once initialized. Returns whether
     /// the target must be polled again (its initialization restarts).
-    pub(crate) fn on_detach_failed(&mut self, session: &str, decision: u64) -> bool {
+    pub(crate) fn on_detach_failed(&mut self, session: &str, decision: u64, now: Instant) -> bool {
         if !self.detach_pending
             || decision != self.detach_decision
             || self.session_id.as_ref().map(|s| s.as_ref()) != Some(session)
@@ -433,7 +433,8 @@ impl Target {
             // fresh one, as the caller's re-attach: the old session's answers
             // and events are then filtered by session, the utility world is
             // created again, and a recovery stays a recovery.
-            self.begin_reattach(Instant::now(), true);
+            // `now` is the handler's clock, the domain `recoveries` is counted in (#1914 gap 1)
+            self.begin_reattach(now, true);
             return true;
         }
         if self.is_initialized() {
@@ -2503,7 +2504,7 @@ mod session_recovery_tests {
         t.reattach(Instant::now(), tx);
         {
             let d = t.detach_decision;
-            t.on_detach_failed("S1", d);
+            t.on_detach_failed("S1", d, Instant::now());
         } // Browser::detach_target's detach failed
         match rx.try_recv() {
             Ok(Some(Ok(page))) => assert_eq!(page.session_id().as_ref(), "S1"),
@@ -2542,7 +2543,10 @@ mod session_recovery_tests {
         t.reattach(Instant::now(), tx);
         {
             let d = t.detach_decision;
-            assert!(t.on_detach_failed("S1", d), "the restart needs a poll");
+            assert!(
+                t.on_detach_failed("S1", d, Instant::now()),
+                "the restart needs a poll"
+            );
         } // the detach failed
         assert!(
             matches!(rx.try_recv(), Ok(None)),
@@ -2574,22 +2578,22 @@ mod session_recovery_tests {
         t.set_desired_attached(false);
         let second = t.begin_detach().unwrap().1; // the overlapping second call
         t.on_session_lost(Instant::now()); // the first detach landed
-        t.on_detach_failed("S1", second); // the second failed
+        t.on_detach_failed("S1", second, Instant::now()); // the second failed
         assert!(!t.desired_attached(), "the successful detach was undone");
         assert!(cx_poll(&mut t).is_none(), "nothing re-attaches it");
         assert!(!t.wants_revival(), "discovery must not revive it either");
         // A failure for the CURRENT pending detach still rolls back.
         let mut u = initialized("S1");
         let first = u.begin_detach().unwrap().1;
-        u.on_detach_failed("S9", first);
+        u.on_detach_failed("S9", first, Instant::now());
         assert!(!u.desired_attached(), "a different session's failure");
         let newer = u.begin_detach().unwrap().1;
-        u.on_detach_failed("S1", first);
+        u.on_detach_failed("S1", first, Instant::now());
         assert!(
             !u.desired_attached(),
             "an older decision's failure (codex R10)"
         );
-        u.on_detach_failed("S1", newer);
+        u.on_detach_failed("S1", newer, Instant::now());
         assert!(u.desired_attached());
     }
 
@@ -2621,7 +2625,7 @@ mod session_recovery_tests {
         assert!(matches!(cx_poll(&mut t), Some(TargetEvent::Request(_))));
         let decision = t.begin_detach().unwrap().1;
         assert!(
-            t.on_detach_failed("S1", decision),
+            t.on_detach_failed("S1", decision, Instant::now()),
             "the restart needs a poll"
         );
         assert!(

@@ -1095,9 +1095,10 @@ impl Handler {
     /// must not be undone by one that failed because the session was gone).
     /// Returns whether the target must be polled again.
     fn on_detach_failed(&mut self, target_id: &TargetId, session: &str, decision: u64) -> bool {
+        let now = self.clock_now();
         self.targets
             .get_mut(target_id)
-            .is_some_and(|target| target.on_detach_failed(session, decision))
+            .is_some_and(|target| target.on_detach_failed(session, decision, now))
     }
 
     /// Returns whether a target was told its attach timed out: it must be
