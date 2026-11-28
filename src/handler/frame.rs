@@ -374,8 +374,10 @@ impl FrameManager {
                 )));
             }
         } else if let Some((req, watcher)) = self.pending_navigations.pop_front() {
-            // queue in the next navigation that is must be fulfilled until `deadline`
-            let deadline = Instant::now() + req.timeout;
+            // queue in the next navigation that is must be fulfilled until `deadline`; stamped on
+            // the `now` the handler passed in (its clock: a pipe connection's injected clock), the
+            // same clock the check above compares against (#1914 gap 1)
+            let deadline = now + req.timeout;
             self.navigation = Some((watcher, deadline));
             return Some(FrameEvent::NavigationRequest(req.id, req.req));
         }
