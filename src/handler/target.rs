@@ -2664,3 +2664,35 @@ mod session_recovery_tests {
         assert!(matches!(rx.try_recv(), Ok(Some(Err(_)))));
     }
 }
+
+#[cfg(test)]
+mod navigation_waiter_tests_1914 {
+    //! screen-play-rs#1914 gap 2: a navigation waiter whose caller went away leaves no state in
+    //! the target after one poll.
+    use super::*;
+    use std::task::Context;
+
+    #[test]
+    fn a_dropped_navigation_waiter_is_pruned_on_the_next_poll() {
+        let info: TargetInfo = serde_json::from_value(serde_json::json!({
+            "targetId": "T1", "type": "page", "title": "", "url": "about:blank",
+            "attached": false, "canAccessOpener": false
+        }))
+        .unwrap();
+        let mut t = Target::new(info, TargetConfig::default(), BrowserContext::default());
+        t.set_session_id(SessionId::from("S1".to_string()));
+        let (live_tx, _live_rx) = futures::channel::oneshot::channel();
+        let (dropped_tx, dropped_rx) = futures::channel::oneshot::channel();
+        t.wait_for_frame_navigation.push(live_tx);
+        t.wait_for_frame_navigation.push(dropped_tx);
+        drop(dropped_rx);
+
+        let waker = futures::task::noop_waker();
+        let _ = t.poll(&mut Context::from_waker(&waker), Instant::now());
+        assert_eq!(
+            t.wait_for_frame_navigation.len(),
+            1,
+            "only the waiter whose caller is still there is kept"
+        );
+    }
+}
