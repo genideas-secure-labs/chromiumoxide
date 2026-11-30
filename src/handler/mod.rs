@@ -268,7 +268,8 @@ impl Handler {
 
     /// A lifecycle for a command the handler issues on its own outside a target's setup
     /// (discovery, a refused session's detach): bounded by the configured budget, stamped now. A
-    /// failed page's close is not one of these: it gets [`Handler::setup_ctx`].
+    /// failed page's close and a failed re-attach's detach are not: they get
+    /// [`Handler::setup_ctx`].
     fn internal_ctx(&self) -> CallContext {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
@@ -1469,9 +1470,18 @@ impl Stream for Handler {
                                 // A step of the target's initialization chain is setup, and so is
                                 // a failed page's close: it queues behind the setup step still on
                                 // the wire, so a shorter budget could retire it unsent and leave
-                                // the tab open (#1914 review R1 F1). Anything else it asks for (a
-                                // failed re-attach's detach) is not.
-                                let ctx = if target.is_initializing() || target.is_closing_page() {
+                                // the tab open (#1914 review R1 F1). So is a failed re-attach's
+                                // detach of its session, the one detach a target sends on the
+                                // browser's own session: retired unsent, it would leave that
+                                // session alive in Chrome (spr#2024 F13 (2); not reached on a pipe
+                                // today, aligned as a precaution).
+                                let session_teardown = req.method
+                                    == crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER
+                                    && req.session_id.is_none();
+                                let ctx = if target.is_initializing()
+                                    || target.is_closing_page()
+                                    || session_teardown
+                                {
                                     pin.setup_ctx()
                                 } else {
                                     pin.internal_ctx()
