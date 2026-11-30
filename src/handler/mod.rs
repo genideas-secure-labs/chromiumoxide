@@ -2158,4 +2158,62 @@ mod setup_lifecycle_tests_1914 {
         let next = the(&after, "Page.getFrameTree");
         assert_eq!(next["sessionId"], RECOVERED);
     }
+
+    /// Create a page for `caller` and run it up to its first setup step on the wire; that step.
+    fn page_on_the_wire(
+        rig: &mut Rig,
+        caller: CallContext,
+    ) -> (Value, futures::channel::oneshot::Receiver<Result<Page>>) {
+        let (page_tx, page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                caller,
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        (the(&calls, "Page.enable"), page_rx)
+    }
+
+    /// Gap 3 with gap 4's budgets (review R1 F1). The caller's per-command budget is shorter than
+    /// the setup budget, and its page's setup step is still on the wire when the caller expires.
+    /// The close of the page it gave up on waits behind that step, which is answered after the
+    /// per-command budget has passed again but within the setup budget. The close still goes out:
+    /// the tab the caller gave up on is not left open.
+    #[test]
+    fn the_close_of_a_page_its_caller_gave_up_on_waits_out_a_slow_setup_step() {
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let (first, mut page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        rig.clock.advance(budget + Duration::from_millis(1));
+        let mut after = rig.turn();
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+        rig.clock.advance_to(Duration::from_secs(25));
+        after.extend(rig.turn());
+        rig.reply(&first, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        the(&after, "Target.closeTarget");
+    }
 }
