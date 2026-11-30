@@ -2297,4 +2297,84 @@ mod setup_lifecycle_tests_1914 {
         );
         the(&after, "Target.closeTarget");
     }
+    /// spr#2024 F13 (1), from #1914 review R2. The close of a page whose caller gave up is refused
+    /// at admission when the pipe's queue is full (`MAX_ADMITTED`). Nothing issues it again once
+    /// the queue drains, so the tab stays open. Here the queue is the page's setup step on the wire
+    /// and another caller's commands behind it, all still live; once every one of them is
+    /// answered, the close must still go out.
+    #[test]
+    fn a_close_refused_by_a_full_queue_is_sent_once_the_queue_drains() {
+        use crate::cdp::browser_protocol::browser::GetVersionParams;
+        use crate::conn::pipe::MAX_ADMITTED;
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let (first, mut page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        // Another caller fills the queue behind the step, its commands live until 19 s.
+        rig.clock.advance(Duration::from_secs(9));
+        let mut answers = Vec::new();
+        for _ in 0..MAX_ADMITTED - 1 {
+            let (tx, rx) = oneshot_channel();
+            let cmd = CommandMessage::new(GetVersionParams::default(), tx).expect("command");
+            rig.tx
+                .try_send(HandlerMessage::WithContext(
+                    Box::new(HandlerMessage::Command(cmd)),
+                    CallContext::of(rig.pipe.start(None)),
+                ))
+                .expect("queued");
+            answers.push(rx);
+            assert!(rig.turn().is_empty(), "the step is still on the wire");
+        }
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "the queue is full"
+        );
+
+        // The page's caller expires: its page is to be closed, while the queue is full.
+        rig.clock
+            .advance(Duration::from_secs(1) + Duration::from_millis(1));
+        let mut after = rig.turn();
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+
+        // Everything ahead of the close is answered, one at a time, before any of it expires.
+        rig.reply(&first, json!({}));
+        for _ in 0..2 * MAX_ADMITTED {
+            let calls = rig.turn();
+            if calls.is_empty() {
+                break;
+            }
+            for call in &calls {
+                if call["method"] == "Browser.getVersion" {
+                    rig.reply(
+                        call,
+                        json!({ "protocolVersion": "1.3", "product": "p", "revision": "r",
+                            "userAgent": "u", "jsVersion": "j" }),
+                    );
+                }
+            }
+            after.extend(calls);
+        }
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let answered = answers
+            .iter_mut()
+            .map(|rx| matches!(rx.try_recv(), Ok(Some(Ok(_)))))
+            .filter(|answered| *answered)
+            .count();
+        assert_eq!(
+            answered,
+            MAX_ADMITTED - 1,
+            "the other caller's commands were all answered"
+        );
+        the(&after, "Target.closeTarget");
+    }
 }
