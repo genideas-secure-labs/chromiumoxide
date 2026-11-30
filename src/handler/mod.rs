@@ -2219,4 +2219,33 @@ mod setup_lifecycle_tests_1914 {
         assert_eq!(rig.ended, None, "the connection is kept");
         the(&after, "Target.closeTarget");
     }
+
+    /// Gap 4 the other way (review R1 F4). The setup budget is a floor, not a cap: a caller who
+    /// configured a per-command budget longer than the setup budget gives its setup steps that
+    /// budget too, as before #1914. A step answered after the setup budget but within the
+    /// per-command one keeps the connection, and the setup goes on.
+    #[test]
+    fn a_setup_step_gets_a_longer_command_budget_too() {
+        let budget = Duration::from_secs(120);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        rig.clock.advance(Duration::from_secs(60));
+        assert!(rig.turn().is_empty(), "nothing is sent while the step is on the wire");
+        assert_eq!(rig.ended, None, "a step within the command budget keeps the connection");
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        the(&calls, "Page.getFrameTree");
+        assert_eq!(rig.ended, None);
+    }
 }
