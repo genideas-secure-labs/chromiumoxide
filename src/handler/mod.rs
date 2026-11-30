@@ -1737,3 +1737,231 @@ pub(crate) enum HandlerMessage {
     #[cfg(feature = "pipe-transport")]
     WithContext(Box<HandlerMessage>, CallContext),
 }
+
+#[cfg(all(test, feature = "pipe-transport"))]
+mod setup_lifecycle_tests_1914 {
+    //! screen-play-rs#1914 gaps 3 and 4: what bounds a target's setup on a pipe connection. The
+    //! handler runs over in-memory pipes against a peer the test plays by hand, one call at a
+    //! time, and every deadline is on a manual clock that moves only when the test moves it.
+    use super::*;
+    use crate::cmd::lifecycle::{LifecycleClock, ManualClock, PipeContext};
+    use crate::conn::pipe::PipeSettings;
+    use crate::error::{PipeClosed, PipeError};
+    use futures::FutureExt;
+    use futures::channel::mpsc::{Sender, channel};
+    use futures::channel::oneshot::channel as oneshot_channel;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    const TARGET: &str = "T-1914";
+    const SESSION: &str = "S-1914";
+
+    struct Rig {
+        handler: Handler,
+        tx: Sender<HandlerMessage>,
+        from_handler: DuplexStream,
+        to_handler: DuplexStream,
+        inbox: Vec<u8>,
+        clock: ManualClock,
+        pipe: PipeContext,
+        /// How the handler ended, if it did: `None` inside for a clean end.
+        ended: Option<Option<PipeClosed>>,
+    }
+
+    impl Rig {
+        fn new(config: HandlerConfig) -> Self {
+            let (conn_w, from_handler) = tokio::io::duplex(1 << 16);
+            let (to_handler, conn_r) = tokio::io::duplex(1 << 16);
+            let clock = ManualClock::new();
+            let shared: Arc<dyn LifecycleClock> = Arc::new(clock.clone());
+            let driver = Arc::new(futures::task::AtomicWaker::new());
+            let budget = config.request_timeout;
+            let conn = Connection::<CdpEventMessage>::pipe(
+                conn_r,
+                conn_w,
+                PipeSettings {
+                    clock: shared.clone(),
+                    default_timeout: budget,
+                    driver: driver.clone(),
+                },
+            )
+            .expect("pipe connection");
+            let pipe = PipeContext {
+                clock: shared,
+                budget,
+                driver,
+            };
+            let (tx, rx) = channel(8);
+            let handler = Handler::new_pipe(conn, rx, config, pipe.clone()).expect("pipe handler");
+            Self {
+                handler,
+                tx,
+                from_handler,
+                to_handler,
+                inbox: Vec::new(),
+                clock,
+                pipe,
+                ended: None,
+            }
+        }
+
+        /// Let the handler run until it has nothing left to do; the calls it wrote meanwhile.
+        fn turn(&mut self) -> Vec<Value> {
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut calls = Vec::new();
+            for _ in 0..16 {
+                if self.ended.is_none() {
+                    match Pin::new(&mut self.handler).poll_next(&mut cx) {
+                        Poll::Pending | Poll::Ready(Some(Ok(()))) => {}
+                        Poll::Ready(None) => self.ended = Some(None),
+                        Poll::Ready(Some(Err(CdpError::Pipe(PipeError::Closed(reason))))) => {
+                            self.ended = Some(Some(reason))
+                        }
+                        Poll::Ready(Some(Err(err))) => panic!("the handler failed: {err}"),
+                    }
+                }
+                let mut buf = [0u8; 4096];
+                while let Some(Ok(n @ 1..)) = self.from_handler.read(&mut buf).now_or_never() {
+                    self.inbox.extend_from_slice(&buf[..n]);
+                }
+                while let Some(end) = self.inbox.iter().position(|b| *b == 0) {
+                    let frame: Vec<u8> = self.inbox.drain(..=end).collect();
+                    calls.push(serde_json::from_slice(&frame[..end]).expect("a JSON call"));
+                }
+            }
+            calls
+        }
+
+        fn send(&mut self, msg: Value) {
+            let mut bytes = serde_json::to_vec(&msg).expect("JSON");
+            bytes.push(0);
+            self.to_handler
+                .write_all(&bytes)
+                .now_or_never()
+                .expect("room in the pipe")
+                .expect("written");
+        }
+
+        fn reply(&mut self, call: &Value, result: Value) {
+            let mut msg = json!({ "id": call["id"], "result": result });
+            if let Some(session) = call.get("sessionId") {
+                msg["sessionId"] = session.clone();
+            }
+            self.send(msg);
+        }
+
+        /// Answer target discovery, the handler's first command.
+        fn discover(&mut self) {
+            let calls = self.turn();
+            let discover = the(&calls, "Target.setDiscoverTargets");
+            self.reply(&discover, json!({}));
+            assert!(self.turn().is_empty());
+        }
+
+        /// Announce the page target, as Chrome does on discovery or for `Target.createTarget`.
+        fn target_created(&mut self) {
+            self.send(json!({ "method": "Target.targetCreated",
+                "params": { "targetInfo": target_info(false) } }));
+        }
+
+        /// Answer the page's attach with its session, its `Target.attachedToTarget` first.
+        fn attached(&mut self, attach: &Value) {
+            self.send(json!({ "method": "Target.attachedToTarget", "params": {
+                "sessionId": SESSION, "targetInfo": target_info(true),
+                "waitingForDebugger": false } }));
+            self.reply(attach, json!({ "sessionId": SESSION }));
+        }
+    }
+
+    fn target_info(attached: bool) -> Value {
+        json!({ "targetId": TARGET, "type": "page", "title": "", "url": "about:blank",
+            "attached": attached, "canAccessOpener": false })
+    }
+
+    fn frame_tree() -> Value {
+        json!({ "frameTree": { "frame": {
+            "id": "F-1914", "loaderId": "L-1914", "url": "about:blank",
+            "domainAndRegistry": "", "securityOrigin": "null", "mimeType": "text/html",
+            "secureContextType": "InsecureScheme",
+            "crossOriginIsolatedContextType": "NotIsolated", "gatedAPIFeatures": [] } } })
+    }
+
+    /// The one call to `method` among `calls`.
+    fn the(calls: &[Value], method: &str) -> Value {
+        let found: Vec<&Value> = calls.iter().filter(|c| c["method"] == method).collect();
+        match found.as_slice() {
+            [call] => (*call).clone(),
+            _ => panic!(
+                "expected one {method}, the handler wrote {:?}",
+                calls.iter().map(|c| &c["method"]).collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    /// Gap 3. A page's initialization runs for the `new_page` caller waiting on it: once that
+    /// caller's lifecycle has ended, no further initialization command goes out, though each step
+    /// on its own would still be within its budget. The page the caller gave up on is closed, and
+    /// the connection is kept.
+    #[test]
+    fn no_init_command_is_sent_after_the_new_page_caller_expired() {
+        let budget = Duration::from_secs(30);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+
+        let caller = rig.pipe.start(None);
+        let deadline = caller.deadline();
+        let (page_tx, mut page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(caller),
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+
+        // The first step is answered half-way through the caller's budget, so the second is
+        // stamped then: on a per-step budget it outlives the caller.
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+        rig.clock.advance(budget / 2);
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let second = the(&calls, "Page.getFrameTree");
+
+        rig.clock.advance(budget / 2 + Duration::from_millis(1));
+        assert!(rig.clock.now() > deadline, "the caller has expired");
+        let mut after = rig.turn();
+        rig.reply(&second, frame_tree());
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let on_page: Vec<&Value> = after
+            .iter()
+            .filter(|c| c["sessionId"] == SESSION)
+            .map(|c| &c["method"])
+            .collect();
+        assert!(
+            on_page.is_empty(),
+            "no initialization command after the caller's deadline; sent {on_page:?}"
+        );
+        the(&after, "Target.closeTarget");
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+    }
+}
