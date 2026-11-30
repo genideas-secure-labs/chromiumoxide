@@ -1934,10 +1934,14 @@ mod setup_lifecycle_tests_1914 {
 
         /// Answer the page's attach with its session, its `Target.attachedToTarget` first.
         fn attached(&mut self, attach: &Value) {
+            self.attached_as(attach, SESSION);
+        }
+
+        fn attached_as(&mut self, attach: &Value, session: &str) {
             self.send(json!({ "method": "Target.attachedToTarget", "params": {
-                "sessionId": SESSION, "targetInfo": target_info(true),
+                "sessionId": session, "targetInfo": target_info(true),
                 "waitingForDebugger": false } }));
-            self.reply(attach, json!({ "sessionId": SESSION }));
+            self.reply(attach, json!({ "sessionId": session }));
         }
     }
 
@@ -2080,5 +2084,72 @@ mod setup_lifecycle_tests_1914 {
         let calls = rig.turn();
         the(&calls, "Page.enable");
         assert_eq!(rig.ended, None);
+    }
+
+    /// Gap 3, recovery. A new page whose first initialization lost its session is re-attached in
+    /// place, its `new_page` caller still waiting. That caller expiring during the re-attach's
+    /// chain must not turn into a failed re-attach: that tears the new session down and attaches
+    /// again, sending more after the caller left, not less. The recovery goes on as it did before
+    /// #1914 (a residual: a recovering page is not bound by its caller).
+    #[test]
+    fn a_new_page_caller_expiring_during_a_recovery_does_not_restart_it() {
+        const RECOVERED: &str = "S-1914-2";
+        let budget = Duration::from_secs(30);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            // The re-attach's step outlives the caller, so the caller's end is all that changes.
+            setup_timeout: budget * 4,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let (page_tx, _page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(rig.pipe.start(None)),
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        // The first session ends mid-initialization; its step is answered after, as the pipe
+        // needs, and the target re-attaches on a new session.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": SESSION, "targetId": TARGET } }));
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let reattach = the(&calls, "Target.attachToTarget");
+        rig.attached_as(&reattach, RECOVERED);
+        let calls = rig.turn();
+        let step = the(&calls, "Page.enable");
+        assert_eq!(step["sessionId"], RECOVERED);
+
+        rig.clock.advance(budget + Duration::from_millis(1));
+        let mut after = rig.turn();
+        rig.reply(&step, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let teardown: Vec<&Value> = after
+            .iter()
+            .map(|c| &c["method"])
+            .filter(|m| *m == "Target.detachFromTarget" || *m == "Target.attachToTarget")
+            .collect();
+        assert!(
+            teardown.is_empty(),
+            "the recovery is not torn down and restarted; sent {teardown:?}"
+        );
+        let next = the(&after, "Page.getFrameTree");
+        assert_eq!(next["sessionId"], RECOVERED);
     }
 }
