@@ -2430,4 +2430,112 @@ mod setup_lifecycle_tests_1914 {
         );
         the(&after, "Target.closeTarget");
     }
+
+    /// spr#2024 F13 (2), from the fix's review R1 F1. A failed re-attach detaches the session it
+    /// still holds (`fail_initialization`). On a pipe that detach can be refused at admission: the
+    /// re-attach's first setup step follows the `Target.attachedToTarget` event, not the attach's
+    /// answer, so it can meet a full queue; it is refused, the re-attach fails with the session
+    /// live, and its detach, submitted in the same pass, is refused too. Once the queue drains, the
+    /// detach must still go out, or the failed session stays alive in Chrome.
+    #[test]
+    fn a_failed_reattachs_detach_refused_by_a_full_queue_is_sent_once_it_drains() {
+        use crate::cdp::browser_protocol::browser::GetVersionParams;
+        use crate::conn::pipe::MAX_ADMITTED;
+        const RECOVERED: &str = "S-1914-2";
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(10),
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        // The first session ends mid-initialization: the target re-attaches in place.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": SESSION, "targetId": TARGET } }));
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let reattach = the(&calls, "Target.attachToTarget");
+
+        // A caller fills the queue behind the re-attach's attach, still on the wire.
+        let mut answers = Vec::new();
+        for _ in 0..MAX_ADMITTED - 1 {
+            let (tx, rx) = oneshot_channel();
+            let cmd = CommandMessage::new(GetVersionParams::default(), tx).expect("command");
+            rig.tx
+                .try_send(HandlerMessage::WithContext(
+                    Box::new(HandlerMessage::Command(cmd)),
+                    CallContext::of(rig.pipe.start(None)),
+                ))
+                .expect("queued");
+            answers.push(rx);
+            assert!(rig.turn().is_empty(), "the attach is still on the wire");
+        }
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "the queue is full"
+        );
+
+        // Chrome announces the new session before it answers the attach: the re-attach's first
+        // step meets the full queue.
+        rig.send(json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": RECOVERED, "targetInfo": target_info(true),
+            "waitingForDebugger": false } }));
+        let mut after = rig.turn();
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "nothing more was admitted"
+        );
+
+        // The attach is answered and the caller's commands drain, before any of them expires.
+        rig.reply(&reattach, json!({ "sessionId": RECOVERED }));
+        for _ in 0..2 * MAX_ADMITTED {
+            let calls = rig.turn();
+            if calls.is_empty() {
+                break;
+            }
+            for call in &calls {
+                if call["method"] == "Browser.getVersion" {
+                    rig.reply(
+                        call,
+                        json!({ "protocolVersion": "1.3", "product": "p", "revision": "r",
+                            "userAgent": "u", "jsVersion": "j" }),
+                    );
+                } else if call["method"] == "Target.detachFromTarget" {
+                    rig.reply(call, json!({}));
+                }
+            }
+            after.extend(calls);
+        }
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let answered = answers
+            .iter_mut()
+            .map(|rx| matches!(rx.try_recv(), Ok(Some(Ok(_)))))
+            .filter(|answered| *answered)
+            .count();
+        assert_eq!(
+            answered,
+            MAX_ADMITTED - 1,
+            "the other caller's commands were all answered"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|c| c["method"] == "Target.detachFromTarget"
+                    && c["params"]["sessionId"] == RECOVERED),
+            "the failed re-attach's session {RECOVERED} is detached; the handler wrote {:?}",
+            after
+                .iter()
+                .map(|c| &c["method"])
+                .filter(|m| *m != "Browser.getVersion")
+                .collect::<Vec<_>>()
+        );
+    }
 }
