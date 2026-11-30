@@ -263,8 +263,8 @@ impl Handler {
     }
 
     /// A lifecycle for a command the handler issues on its own outside a target's setup
-    /// (discovery, a refused session's detach, a failed page's close): bounded by the configured
-    /// budget, stamped now.
+    /// (discovery, a refused session's detach): bounded by the configured budget, stamped now. A
+    /// failed page's close is not one of these: it gets [`Handler::setup_ctx`].
     fn internal_ctx(&self) -> CallContext {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
@@ -1424,9 +1424,12 @@ impl Stream for Handler {
                         match event {
                             TargetEvent::Request(req) => {
                                 let method = req.method.clone();
-                                // A step of the target's initialization chain is setup; anything
-                                // else it asks for (a failed page's close, a detach) is not.
-                                let ctx = if target.is_initializing() {
+                                // A step of the target's initialization chain is setup, and so is
+                                // a failed page's close: it queues behind the setup step still on
+                                // the wire, so a shorter budget could retire it unsent and leave
+                                // the tab open (#1914 review R1 F1). Anything else it asks for (a
+                                // failed re-attach's detach) is not.
+                                let ctx = if target.is_initializing() || target.is_closing_page() {
                                     pin.setup_ctx()
                                 } else {
                                     pin.internal_ctx()

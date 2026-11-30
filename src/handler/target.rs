@@ -1374,6 +1374,13 @@ impl Target {
         self.init_state.is_initializing()
     }
 
+    /// Whether this is a page whose initialization failed and is being closed. The one request
+    /// such a page still issues is its `Target.closeTarget` (`fail_initialization`): a non-child
+    /// `Closing` target polls to nothing else.
+    pub(crate) fn is_closing_page(&self) -> bool {
+        matches!(self.init_state, TargetInit::Closing) && !self.child
+    }
+
     /// Set the sender half of the channel who requested the creation of this
     /// target
     pub fn set_initiator(&mut self, tx: Sender<Result<Page>>) {
