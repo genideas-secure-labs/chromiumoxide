@@ -1972,4 +1972,55 @@ mod setup_lifecycle_tests_1914 {
             other => panic!("the waiting caller hears Timeout, got {other:?}"),
         }
     }
+
+    /// Gap 4. A cold start: the first page, adopted (nothing waits on it), and one of its setup
+    /// steps is answered long after the per-command budget, as Chrome does while it loads a large
+    /// profile or its first navigation. The step is setup, not a caller's command: it is bounded
+    /// by the setup budget, and the connection is kept and the setup goes on.
+    #[test]
+    fn a_setup_step_answered_after_the_command_budget_keeps_the_connection() {
+        let budget = Duration::from_millis(100);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        rig.clock.advance(budget * 10);
+        assert!(rig.turn().is_empty(), "nothing is sent while the step is on the wire");
+        assert_eq!(rig.ended, None, "a slow setup step keeps the connection");
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        the(&calls, "Page.getFrameTree");
+        assert_eq!(rig.ended, None);
+    }
+
+    /// Gap 4, the setup's first step: a page's attach answered after the per-command budget keeps
+    /// the connection too, and the page's initialization follows.
+    #[test]
+    fn a_slow_attach_on_a_cold_start_keeps_the_connection() {
+        let budget = Duration::from_millis(100);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+
+        rig.clock.advance(budget * 10);
+        assert!(rig.turn().is_empty(), "nothing is sent while the attach is on the wire");
+        assert_eq!(rig.ended, None, "a slow attach keeps the connection");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        the(&calls, "Page.enable");
+        assert_eq!(rig.ended, None);
+    }
 }
