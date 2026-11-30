@@ -2055,7 +2055,10 @@ mod setup_lifecycle_tests_1914 {
         let first = the(&calls, "Page.enable");
 
         rig.clock.advance(budget * 10);
-        assert!(rig.turn().is_empty(), "nothing is sent while the step is on the wire");
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the step is on the wire"
+        );
         assert_eq!(rig.ended, None, "a slow setup step keeps the connection");
         rig.reply(&first, json!({}));
         let calls = rig.turn();
@@ -2078,7 +2081,10 @@ mod setup_lifecycle_tests_1914 {
         let attach = the(&calls, "Target.attachToTarget");
 
         rig.clock.advance(budget * 10);
-        assert!(rig.turn().is_empty(), "nothing is sent while the attach is on the wire");
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the attach is on the wire"
+        );
         assert_eq!(rig.ended, None, "a slow attach keeps the connection");
         rig.attached(&attach);
         let calls = rig.turn();
