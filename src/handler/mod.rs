@@ -283,7 +283,7 @@ impl Handler {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
             return CallContext::of(crate::cmd::lifecycle::CommandLifecycle::new(
-                pipe.clock.now() + self.config.setup_timeout,
+                pipe.clock.now() + self.setup_budget(),
                 pipe.driver.clone(),
             ));
         }
@@ -295,10 +295,17 @@ impl Handler {
     /// configured `request_timeout`, as before (#1914 gap 4).
     fn init_step_timeout(&self) -> Duration {
         if self.is_pipe() {
-            self.config.setup_timeout
+            self.setup_budget()
         } else {
             self.config.request_timeout
         }
+    }
+
+    /// The budget of one setup step on a pipe: `setup_timeout`, or the per-command budget when
+    /// that is longer (#1914 review R1 F4). The one place both the wire lifecycle and the chain's
+    /// window take it from, so the two cannot disagree.
+    fn setup_budget(&self) -> Duration {
+        self.config.setup_timeout.max(self.config.request_timeout)
     }
 
     /// `ctx` if it carries a lifecycle, otherwise a handler-owned one.
@@ -1667,8 +1674,10 @@ pub struct HandlerConfig {
     /// slow first navigation, can answer a setup step later than that, and would take the whole
     /// connection down during page setup. The default is [`REQUEST_TIMEOUT`], the window every
     /// setup step has always had on a WebSocket, and it does not follow a shorter
-    /// `request_timeout`. A `new_page` caller still gets its own budget: once it stops waiting,
-    /// no further step of that page's setup is issued.
+    /// `request_timeout`. It is a floor: a step's budget is the longer of the two, so a longer
+    /// `request_timeout` still covers setup as it did before (#1914 review R1 F4). A `new_page`
+    /// caller still gets its own budget: once it stops waiting, no further step of that page's
+    /// setup is issued.
     pub setup_timeout: Duration,
     /// Whether to enable request interception
     pub request_intercept: bool,
