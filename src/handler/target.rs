@@ -1395,9 +1395,13 @@ impl Target {
     /// Whether the caller waiting on this target's first initialization has stopped waiting: its
     /// lifecycle expired or was cancelled, on the handler's clock. Only a pipe page's caller
     /// carries a lifecycle; a WebSocket page's never stops its initialization here.
+    ///
+    /// Not during a re-attach: a failed re-attach does not stop, it detaches its session and
+    /// attaches again, so ending one here would send more after the caller left, not less. A
+    /// recovering page goes on as before #1914, unbound by its caller (a residual).
     fn initiator_gone(&self, now: Instant) -> bool {
         #[cfg(feature = "pipe-transport")]
-        if self.initiator.is_some() {
+        if self.initiator.is_some() && !self.reattaching {
             return self
                 .initiator_ctx
                 .lifecycle
