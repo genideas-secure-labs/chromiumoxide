@@ -592,9 +592,8 @@ impl Handler {
     }
 
     /// Send again each teardown request the pipe refused at admission (spr#2024 F13), oldest
-    /// first, under the setup budget as its first attempt had. Called at the top of each pass,
-    /// before callers' messages are drained, so the oldest refused teardown gets the slot an answer
-    /// freed. One still refused waits for the next pass. One whose target is gone is dropped (its
+    /// first, under the setup budget as its first attempt had. Called once per pass, after the
+    /// targets were polled (see the call site for why). One still refused waits for the next pass. One whose target is gone is dropped (its
     /// sessions went with it), and so is a close whose target is no longer closing (an explicit
     /// re-attach took it over), and a detach whose session has already ended: Chrome would answer
     /// it with an error, and on a pipe an error answer ends the connection for every caller
@@ -963,21 +962,20 @@ impl Handler {
                 .build();
             let target_id = session.target_id().clone();
             let now = self.clock_now();
-            // A teardown, like a failed re-attach's detach: under the setup budget, so it is not
-            // retired unsent behind a setup step, and kept when the pipe refuses it at admission,
-            // so the stray session is not left alive in Chrome (spr#2024 F13, review R2 F5).
-            let ctx = self.setup_ctx();
-            let req = CdpRequest {
-                method: params.identifier(),
-                session_id: None,
-                params: serde_json::to_value(params).unwrap(),
-            };
-            let kept = req.clone();
-            if let Err(err) = self.submit_internal_command(target_id.clone(), req, None, now, ctx) {
-                tracing::debug!(%err, "detach of a refused session was not sent yet");
-                if self.is_pipe() {
-                    self.refused_teardowns.push((target_id, kept));
-                }
+            let ctx = self.internal_ctx();
+            if let Err(err) = self.submit_internal_command(
+                target_id,
+                CdpRequest {
+                    method: params.identifier(),
+                    session_id: None,
+                    params: serde_json::to_value(params).unwrap(),
+                },
+                None,
+                now,
+                ctx,
+            ) {
+                // Nothing waits on this cleanup; the stray session stays until the peer ends it.
+                tracing::debug!(%err, "detach of a refused session was not sent");
             }
         }
         self.sessions.insert(event.session_id, session);
@@ -1464,9 +1462,6 @@ impl Stream for Handler {
 
         loop {
             let now = pin.clock_now();
-            // The oldest refused teardown first, before callers' messages can take the slot an
-            // answer freed (spr#2024 F13, review R1 F2).
-            let retried = pin.retry_refused_teardowns(now);
             // temporary pinning of the browser receiver should be safe as we are pinning
             // through the already pinned self. with the receivers we can also
             // safely ignore exhaustion as those are fused.
@@ -1486,12 +1481,13 @@ impl Stream for Handler {
                                 // the wire, so a shorter budget could retire it unsent and leave
                                 // the tab open (#1914 review R1 F1). So is a detach a target sends
                                 // on the browser's own session: a failed re-attach's detach of the
-                                // session it held (and a service worker's, when its page has no
-                                // session at that moment). Retired unsent, the first would leave
-                                // that session alive in Chrome. That retirement is not reached on a
-                                // pipe by the routes checked (spr#2024); the setup budget is a
-                                // precaution. Refused at admission, the detach is reached, and it is
-                                // kept and sent again like the close (spr#2024 F13 (2)).
+                                // session it held. Retired unsent, it would leave that session
+                                // alive in Chrome. That retirement is not reached on a pipe by the
+                                // routes checked (spr#2024); the setup budget is a precaution.
+                                // Refused at admission, the detach is reached, and it is kept and
+                                // sent again like the close (spr#2024 F13 (2)). (A service worker's
+                                // detach goes out on its page's session; were one ever sent on the
+                                // browser's, its session is not tracked and the retry drops it.)
                                 let session_teardown = req.method
                                     == crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER
                                     && req.session_id.is_none();
@@ -1584,7 +1580,17 @@ impl Stream for Handler {
                 }
             }
 
-            let mut done = !retried;
+            let mut done = true;
+            // After the targets were polled, not before: a setup step refused at admission fails
+            // its target (and a refused re-attach spends its recovery budget), while a refused
+            // teardown only waits. So a slot an answer freed goes to the targets' next steps first;
+            // run ahead of them, a kept teardown took the one slot a healthy page's next step
+            // needed and that page was closed (spr#2024 F13, review R3 F7, F8). A caller's
+            // message drained earlier in the pass can still take it first; the teardown then
+            // waits for the next free slot.
+            if pin.retry_refused_teardowns(now) {
+                done = false;
+            }
             // On a pipe, how many messages this pass may still read before yielding, so a flood
             // of events cannot keep the task from its sweeps (and other tasks) forever.
             let mut read_budget = PIPE_READ_BUDGET;
