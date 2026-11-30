@@ -383,13 +383,13 @@ impl Handler {
     fn on_response(&mut self, resp: Response) {
         if let Some((req, method, _)) = self.pending_commands.remove(&resp.id) {
             match req {
-                PendingRequest::CreateTarget(tx) => {
+                PendingRequest::CreateTarget(tx, caller) => {
                     match to_command_response::<CreateTargetParams>(resp, method) {
                         Ok(resp) => {
                             if let Some(target) = self.targets.get_mut(&resp.target_id) {
                                 // move the sender to the target that sends its page once
-                                // initialized
-                                target.set_initiator(tx);
+                                // initialized, with the lifecycle of the caller behind it
+                                target.set_initiator_with(tx, caller);
                             } else {
                                 // TODO can this even happen?
                                 panic!("Created target not present")
@@ -673,13 +673,18 @@ impl Handler {
         match url::Url::parse(&params.url) {
             Ok(_) => {
                 let method = params.identifier();
+                // The caller's own lifecycle, not a handler-owned one: the page's initialization
+                // runs for it (#1914 gap 3).
+                let caller = ctx.clone();
                 let ctx = self.ctx_or_internal(ctx);
                 match serde_json::to_value(params) {
                     Ok(params) => match self.submit(method.clone(), None, params, ctx) {
                         Ok(call_id) => {
                             let now = self.clock_now();
-                            self.pending_commands
-                                .insert(call_id, (PendingRequest::CreateTarget(tx), method, now));
+                            self.pending_commands.insert(
+                                call_id,
+                                (PendingRequest::CreateTarget(tx, caller), method, now),
+                            );
                         }
                         Err(err) => {
                             let _ = tx.send(Err(err)).ok();
@@ -1126,7 +1131,7 @@ impl Handler {
     fn fail_request(&mut self, req: PendingRequest, err: impl Fn() -> CdpError) -> bool {
         let mut marked = false;
         match req {
-            PendingRequest::CreateTarget(tx) => {
+            PendingRequest::CreateTarget(tx, _) => {
                 let _ = tx.send(Err(err()));
             }
             PendingRequest::GetTargets(tx) => {
@@ -1685,7 +1690,10 @@ enum NavigationRequest {
 enum PendingRequest {
     /// A Request to create a new `Target` that results in the creation of a
     /// `Page` that represents a browser page.
-    CreateTarget(OneshotSender<Result<Page>>),
+    ///
+    /// With the lifecycle of the caller that waits for that page, if it carries one: the
+    /// target's initialization runs only while that caller still waits (#1914 gap 3).
+    CreateTarget(OneshotSender<Result<Page>>, CallContext),
     /// A Request to fetch old `Target`s created before connection
     GetTargets(OneshotSender<Result<Vec<TargetInfo>>>),
     /// A Request to navigate a specific `Target`.

@@ -152,6 +152,9 @@ pub struct Target {
     wait_for_frame_navigation: Vec<Sender<ArcHttpRequest>>,
     /// The sender who requested the page.
     initiator: Option<Sender<Result<Page>>>,
+    /// The lifecycle of the `new_page` caller behind `initiator`, if it carries one (a pipe
+    /// page's): the first initialization runs only while that caller still waits (#1914 gap 3).
+    initiator_ctx: crate::cmd::CallContext,
     /// An `iframe` target auto-attached under another target's session (an out-of-process
     /// frame), bound to the session it came with ([`Target::new_child`]).
     child: bool,
@@ -211,6 +214,7 @@ impl Target {
             queued_events: Default::default(),
             event_listeners: Default::default(),
             initiator: None,
+            initiator_ctx: Default::default(),
             browser_context,
             child: false,
             desired_attached: true,
@@ -1062,6 +1066,12 @@ impl Target {
         // deadline) leaves no state behind (#1914 gap 2). Sending to it would be a no-op anyway.
         self.wait_for_frame_navigation.retain(|tx| !tx.is_canceled());
         if self.init_state.commands_mut().is_some() {
+            if self.initiator_gone(now) {
+                // The caller this initialization runs for stopped waiting: nothing more of it is
+                // sent, and the page it would have handed over is closed (#1914 gap 3).
+                let ev = self.fail_initialization(CdpError::Timeout, now);
+                return self.continue_after_failure(ev, cx, now);
+            }
             if let Some((_method, err)) = self.init_error.take() {
                 let ev = self.fail_initialization(CdpError::Chrome(err), now);
                 return self.continue_after_failure(ev, cx, now);
@@ -1362,6 +1372,35 @@ impl Target {
     /// target
     pub fn set_initiator(&mut self, tx: Sender<Result<Page>>) {
         self.initiator = Some(tx);
+    }
+
+    /// [`Target::set_initiator`] for a caller whose lifecycle bounds the initialization it waits
+    /// on (#1914 gap 3): once that lifecycle has ended, no further initialization command is
+    /// issued. The command on the wire keeps a handler-owned lifecycle, so a caller that expires
+    /// or is dropped mid-initialization does not end a pipe connection.
+    pub(crate) fn set_initiator_with(
+        &mut self,
+        tx: Sender<Result<Page>>,
+        ctx: crate::cmd::CallContext,
+    ) {
+        self.initiator = Some(tx);
+        self.initiator_ctx = ctx;
+    }
+
+    /// Whether the caller waiting on this target's first initialization has stopped waiting: its
+    /// lifecycle expired or was cancelled, on the handler's clock. Only a pipe page's caller
+    /// carries a lifecycle; a WebSocket page's never stops its initialization here.
+    fn initiator_gone(&self, now: Instant) -> bool {
+        #[cfg(feature = "pipe-transport")]
+        if self.initiator.is_some() {
+            return self
+                .initiator_ctx
+                .lifecycle
+                .as_ref()
+                .is_some_and(|lifecycle| !lifecycle.is_live(now));
+        }
+        let _ = now;
+        false
     }
 
     pub(crate) fn page_init_commands(timeout: Duration, stealth_mode: bool) -> CommandChain {
