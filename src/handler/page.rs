@@ -155,9 +155,24 @@ impl PageInner {
         }
     }
 
-    /// This creates navigation future with the final http response when the page is loaded
-    pub(crate) fn wait_for_navigation(&self) -> TargetMessageFuture<ArcHttpRequest> {
-        TargetMessageFuture::<ArcHttpRequest>::wait_for_navigation(self.sender.clone())
+    /// Wait for the page's navigation to finish; the final http response.
+    ///
+    /// On a pipe page the wait carries the caller's budget (the configured request budget, on
+    /// the connection's clock, counted from the first poll) and ends with `Timeout` there
+    /// (#1914 review R1 F2): nothing else answers a waiter whose navigation never loads. Its
+    /// dropped waiter is pruned by the target (#1914 gap 2). A WebSocket page waits as before.
+    pub(crate) async fn wait_for_navigation(&self) -> Result<ArcHttpRequest> {
+        let wait = TargetMessageFuture::<ArcHttpRequest>::wait_for_navigation(self.sender.clone());
+        #[cfg(feature = "pipe-transport")]
+        if let Some(pipe) = &self.pipe {
+            let deadline = pipe.start(None).deadline();
+            let sleep = pipe.clock.sleep_until(deadline);
+            return match futures::future::select(std::pin::pin!(wait), sleep).await {
+                futures::future::Either::Left((res, _)) => res,
+                futures::future::Either::Right(_) => Err(CdpError::Timeout),
+            };
+        }
+        wait.await
     }
 
     /// This creates HTTP future with navigation and responds with the final
