@@ -155,9 +155,24 @@ impl PageInner {
         }
     }
 
-    /// This creates navigation future with the final http response when the page is loaded
-    pub(crate) fn wait_for_navigation(&self) -> TargetMessageFuture<ArcHttpRequest> {
-        TargetMessageFuture::<ArcHttpRequest>::wait_for_navigation(self.sender.clone())
+    /// Wait for the page's navigation to finish; the final http response.
+    ///
+    /// On a pipe page the wait carries the caller's budget (the configured request budget, on
+    /// the connection's clock, counted from the first poll) and ends with `Timeout` there
+    /// (#1914 review R1 F2): nothing else answers a waiter whose navigation never loads. Its
+    /// dropped waiter is pruned by the target (#1914 gap 2). A WebSocket page waits as before.
+    pub(crate) async fn wait_for_navigation(&self) -> Result<ArcHttpRequest> {
+        let wait = TargetMessageFuture::<ArcHttpRequest>::wait_for_navigation(self.sender.clone());
+        #[cfg(feature = "pipe-transport")]
+        if let Some(pipe) = &self.pipe {
+            let deadline = pipe.start(None).deadline();
+            let sleep = pipe.clock.sleep_until(deadline);
+            return match futures::future::select(std::pin::pin!(wait), sleep).await {
+                futures::future::Either::Left((res, _)) => res,
+                futures::future::Either::Right(_) => Err(CdpError::Timeout),
+            };
+        }
+        wait.await
     }
 
     /// This creates HTTP future with navigation and responds with the final
@@ -553,5 +568,54 @@ pub(crate) fn page_channel_error(err: impl Into<ChannelError>) -> CdpError {
     match err.into() {
         ChannelError::Send(err) if !err.is_disconnected() => ChannelError::Send(err).into(),
         _ => ChannelError::PageClosed.into(),
+    }
+}
+
+#[cfg(all(test, feature = "pipe-transport"))]
+mod standalone_wait_tests_1914 {
+    //! #1914 review R1 F2: a pipe page's standalone navigation wait (`Page::wait_for_navigation`,
+    //! `wait_for_navigation_response`, `reload`) carries the caller's budget, on the connection's
+    //! clock, counted from its first poll.
+    use super::*;
+    use crate::cmd::lifecycle::{ManualClock, PipeContext};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    #[test]
+    fn a_standalone_navigation_wait_ends_at_the_callers_deadline() {
+        let budget = Duration::from_secs(30);
+        let clock = ManualClock::new();
+        let handle = PageHandle::new_on_pipe(
+            TargetId::from("T-1914".to_string()),
+            SessionId::from("S-1914".to_string()),
+            None,
+            PipeContext {
+                clock: Arc::new(clock.clone()),
+                budget,
+                driver: Arc::new(futures::task::AtomicWaker::new()),
+            },
+        );
+        let inner = handle.inner().clone();
+        let mut wait: Pin<Box<dyn Future<Output = Result<ArcHttpRequest>>>> =
+            Box::pin(async move { inner.wait_for_navigation().await });
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // The first polls hand the waiter to the target; nothing answers it.
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        clock.advance(budget - Duration::from_millis(1));
+        assert!(
+            wait.as_mut().poll(&mut cx).is_pending(),
+            "1 ms before the deadline the navigation is still awaited"
+        );
+        clock.advance(Duration::from_millis(2));
+        match wait.as_mut().poll(&mut cx) {
+            Poll::Ready(Err(CdpError::Timeout)) => {}
+            other => panic!("past the deadline the wait ends with Timeout, got {other:?}"),
+        }
+        drop(handle);
     }
 }

@@ -86,7 +86,9 @@ pub enum Transport {
 #[derive(Debug, Clone)]
 pub struct PipeConfig {
     /// The handler's configuration. Its `request_timeout` is the budget every command gets,
-    /// counted from the first poll of the call that makes it.
+    /// counted from the first poll of the call that makes it; a step of a target's setup that no
+    /// caller bounds gets `setup_timeout` instead (or this budget, if longer), counted from when
+    /// it is issued.
     pub handler: HandlerConfig,
     /// The clock deadlines are stamped and checked with.
     pub clock: std::sync::Arc<dyn crate::cmd::lifecycle::LifecycleClock>,
@@ -204,10 +206,12 @@ impl Browser {
     #[cfg(feature = "pipe-transport")]
     ///
     /// Every command gets the handler's `request_timeout` as its budget, counted from the first
-    /// poll of the call that makes it; see [`crate::conn::pipe`] for what the connection
-    /// guarantees. The returned [`Handler`] is the only thing that reads and writes the pipe: poll
-    /// it until it ends, and drop it to release both endpoints. If the first command (target
-    /// discovery) cannot be admitted, this fails and both endpoints are dropped.
+    /// poll of the call that makes it (a step of a target's setup that no caller bounds gets
+    /// `setup_timeout`, or this budget if longer, counted from when it is issued); see
+    /// [`crate::conn::pipe`] for what the connection guarantees. The returned [`Handler`] is the
+    /// only thing that reads and writes the pipe: poll it until it ends, and drop it to release
+    /// both endpoints. If the first command (target discovery) cannot be admitted, this fails and
+    /// both endpoints are dropped.
     #[cfg(feature = "pipe-transport")]
     pub fn connect_pipe<R, W>(reader: R, writer: W, config: PipeConfig) -> Result<(Self, Handler)>
     where
@@ -342,6 +346,8 @@ impl Browser {
             viewport: config.viewport.clone(),
             context_ids: Vec::new(),
             request_timeout: config.request_timeout,
+            // Read on a pipe connection only; this handler is a WebSocket one.
+            setup_timeout: HandlerConfig::default().setup_timeout,
             request_intercept: config.request_intercept,
             cache_enabled: config.cache_enabled,
             stealth_mode: config.hidden,

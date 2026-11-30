@@ -262,14 +262,50 @@ impl Handler {
         Instant::now()
     }
 
-    /// A lifecycle for a command the handler issues on its own (target initialization,
-    /// discovery, a refused session's detach): bounded by the configured budget, stamped now.
+    /// A lifecycle for a command the handler issues on its own outside a target's setup
+    /// (discovery, a refused session's detach): bounded by the configured budget, stamped now. A
+    /// failed page's close is not one of these: it gets [`Handler::setup_ctx`].
     fn internal_ctx(&self) -> CallContext {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
             return CallContext::of(pipe.start(None));
         }
         CallContext::default()
+    }
+
+    /// A lifecycle for one step of a target's setup (its attach, a step of its initialization
+    /// chain), stamped now: bounded by the setup budget, not the per-command one (#1914 gap 4). On
+    /// a pipe, a step still on the wire when its lifecycle ends ends the connection
+    /// (`ActiveExpired`), so the per-command budget a caller chose for its own commands would let
+    /// a slow cold start end the connection during page setup. A caller waiting on that setup
+    /// bounds it by gating the next step (`Target::set_initiator_with`), not through this.
+    fn setup_ctx(&self) -> CallContext {
+        #[cfg(feature = "pipe-transport")]
+        if let Some(pipe) = &self.pipe {
+            return CallContext::of(crate::cmd::lifecycle::CommandLifecycle::new(
+                pipe.clock.now() + self.setup_budget(),
+                pipe.driver.clone(),
+            ));
+        }
+        CallContext::default()
+    }
+
+    /// The window of one step of a target's initialization chain: on a pipe the setup budget,
+    /// the same one its wire lifecycle gets ([`Handler::setup_ctx`]); on a WebSocket the
+    /// configured `request_timeout`, as before (#1914 gap 4).
+    fn init_step_timeout(&self) -> Duration {
+        if self.is_pipe() {
+            self.setup_budget()
+        } else {
+            self.config.request_timeout
+        }
+    }
+
+    /// The budget of one setup step on a pipe: `setup_timeout`, or the per-command budget when
+    /// that is longer (#1914 review R1 F4). The one place both the wire lifecycle and the chain's
+    /// window take it from, so the two cannot disagree.
+    fn setup_budget(&self) -> Duration {
+        self.config.setup_timeout.max(self.config.request_timeout)
     }
 
     /// `ctx` if it carries a lifecycle, otherwise a handler-owned one.
@@ -383,13 +419,13 @@ impl Handler {
     fn on_response(&mut self, resp: Response) {
         if let Some((req, method, _)) = self.pending_commands.remove(&resp.id) {
             match req {
-                PendingRequest::CreateTarget(tx) => {
+                PendingRequest::CreateTarget(tx, caller) => {
                     match to_command_response::<CreateTargetParams>(resp, method) {
                         Ok(resp) => {
                             if let Some(target) = self.targets.get_mut(&resp.target_id) {
                                 // move the sender to the target that sends its page once
-                                // initialized
-                                target.set_initiator(tx);
+                                // initialized, with the lifecycle of the caller behind it
+                                target.set_initiator_with(tx, caller);
                             } else {
                                 // TODO can this even happen?
                                 panic!("Created target not present")
@@ -673,13 +709,18 @@ impl Handler {
         match url::Url::parse(&params.url) {
             Ok(_) => {
                 let method = params.identifier();
+                // The caller's own lifecycle, not a handler-owned one: the page's initialization
+                // runs for it (#1914 gap 3).
+                let caller = ctx.clone();
                 let ctx = self.ctx_or_internal(ctx);
                 match serde_json::to_value(params) {
                     Ok(params) => match self.submit(method.clone(), None, params, ctx) {
                         Ok(call_id) => {
                             let now = self.clock_now();
-                            self.pending_commands
-                                .insert(call_id, (PendingRequest::CreateTarget(tx), method, now));
+                            self.pending_commands.insert(
+                                call_id,
+                                (PendingRequest::CreateTarget(tx, caller), method, now),
+                            );
                         }
                         Err(err) => {
                             let _ = tx.send(Err(err)).ok();
@@ -798,7 +839,7 @@ impl Handler {
             event.target_info,
             TargetConfig {
                 ignore_https_errors: self.config.ignore_https_errors,
-                request_timeout: self.config.request_timeout,
+                request_timeout: self.init_step_timeout(),
                 viewport: self.config.viewport.clone(),
                 request_intercept: self.config.request_intercept,
                 cache_enabled: self.config.cache_enabled,
@@ -938,7 +979,7 @@ impl Handler {
             event.target_info,
             TargetConfig {
                 ignore_https_errors: self.config.ignore_https_errors,
-                request_timeout: self.config.request_timeout,
+                request_timeout: self.init_step_timeout(),
                 // The viewport is the page's.
                 viewport: None,
                 // A request paused on the child's session would reach no listener of the page's.
@@ -1095,9 +1136,10 @@ impl Handler {
     /// must not be undone by one that failed because the session was gone).
     /// Returns whether the target must be polled again.
     fn on_detach_failed(&mut self, target_id: &TargetId, session: &str, decision: u64) -> bool {
+        let now = self.clock_now();
         self.targets
             .get_mut(target_id)
-            .is_some_and(|target| target.on_detach_failed(session, decision))
+            .is_some_and(|target| target.on_detach_failed(session, decision, now))
     }
 
     /// Returns whether a target was told its attach timed out: it must be
@@ -1125,7 +1167,7 @@ impl Handler {
     fn fail_request(&mut self, req: PendingRequest, err: impl Fn() -> CdpError) -> bool {
         let mut marked = false;
         match req {
-            PendingRequest::CreateTarget(tx) => {
+            PendingRequest::CreateTarget(tx, _) => {
                 let _ = tx.send(Err(err()));
             }
             PendingRequest::GetTargets(tx) => {
@@ -1389,7 +1431,16 @@ impl Stream for Handler {
                         match event {
                             TargetEvent::Request(req) => {
                                 let method = req.method.clone();
-                                let ctx = pin.internal_ctx();
+                                // A step of the target's initialization chain is setup, and so is
+                                // a failed page's close: it queues behind the setup step still on
+                                // the wire, so a shorter budget could retire it unsent and leave
+                                // the tab open (#1914 review R1 F1). Anything else it asks for (a
+                                // failed re-attach's detach) is not.
+                                let ctx = if target.is_initializing() || target.is_closing_page() {
+                                    pin.setup_ctx()
+                                } else {
+                                    pin.internal_ctx()
+                                };
                                 if let Err(err) = pin.submit_internal_command(
                                     target.target_id().clone(),
                                     req,
@@ -1406,8 +1457,16 @@ impl Stream for Handler {
                                 }
                             }
                             TargetEvent::Attach(req, attempt) => {
-                                // A re-attaching caller's lifecycle bounds its attach.
+                                // A re-attaching caller's lifecycle bounds its attach; an attach
+                                // nobody waits on is setup.
                                 let ctx = target.take_attach_context();
+                                #[cfg(feature = "pipe-transport")]
+                                let ctx = if ctx.lifecycle.is_some() {
+                                    ctx
+                                } else {
+                                    pin.setup_ctx()
+                                };
+                                #[cfg(not(feature = "pipe-transport"))]
                                 let ctx = pin.ctx_or_internal(ctx);
                                 if pin
                                     .submit_internal_command(
@@ -1604,6 +1663,22 @@ pub struct HandlerConfig {
     pub context_ids: Vec<BrowserContextId>,
     /// default request timeout to use
     pub request_timeout: Duration,
+    /// On a pipe connection, the budget of each step of a target's setup that no caller bounds:
+    /// its `Target.attachToTarget` and each command of its initialization chain, counted from
+    /// when that step is issued (screen-play-rs#1914 gap 4). Not read on a WebSocket connection,
+    /// whose setup steps keep `request_timeout`.
+    ///
+    /// Why it is not `request_timeout`: on a pipe, a command still on the wire when its budget
+    /// ends ends the connection (`PipeClosed::ActiveExpired`), because its effect is unknown. A
+    /// caller sizes `request_timeout` for its own commands; a cold start of a large profile, or a
+    /// slow first navigation, can answer a setup step later than that, and would take the whole
+    /// connection down during page setup. The default is [`REQUEST_TIMEOUT`], the window every
+    /// setup step has always had on a WebSocket, and it does not follow a shorter
+    /// `request_timeout`. It is a floor: a step's budget is the longer of the two, so a longer
+    /// `request_timeout` still covers setup as it did before (#1914 review R1 F4). A `new_page`
+    /// caller still gets its own budget: once it stops waiting, no further step of that page's
+    /// setup is issued.
+    pub setup_timeout: Duration,
     /// Whether to enable request interception
     pub request_intercept: bool,
     /// Whether to enable cache
@@ -1628,6 +1703,7 @@ impl Default for HandlerConfig {
             viewport: Default::default(),
             context_ids: Vec::new(),
             request_timeout: Duration::from_millis(REQUEST_TIMEOUT),
+            setup_timeout: Duration::from_millis(REQUEST_TIMEOUT),
             request_intercept: false,
             cache_enabled: true,
             stealth_mode: false,
@@ -1684,7 +1760,10 @@ enum NavigationRequest {
 enum PendingRequest {
     /// A Request to create a new `Target` that results in the creation of a
     /// `Page` that represents a browser page.
-    CreateTarget(OneshotSender<Result<Page>>),
+    ///
+    /// With the lifecycle of the caller that waits for that page, if it carries one: the
+    /// target's initialization runs only while that caller still waits (#1914 gap 3).
+    CreateTarget(OneshotSender<Result<Page>>, CallContext),
     /// A Request to fetch old `Target`s created before connection
     GetTargets(OneshotSender<Result<Vec<TargetInfo>>>),
     /// A Request to navigate a specific `Target`.
@@ -1735,4 +1814,487 @@ pub(crate) enum HandlerMessage {
     /// (screen-play-rs#1735): stamped at the first poll of the API future, not at receipt here.
     #[cfg(feature = "pipe-transport")]
     WithContext(Box<HandlerMessage>, CallContext),
+}
+
+#[cfg(all(test, feature = "pipe-transport"))]
+mod setup_lifecycle_tests_1914 {
+    //! screen-play-rs#1914 gaps 3 and 4: what bounds a target's setup on a pipe connection. The
+    //! handler runs over in-memory pipes against a peer the test plays by hand, one call at a
+    //! time, and every deadline is on a manual clock that moves only when the test moves it.
+    use super::*;
+    use crate::cmd::lifecycle::{LifecycleClock, ManualClock, PipeContext};
+    use crate::conn::pipe::PipeSettings;
+    use crate::error::{PipeClosed, PipeError};
+    use futures::FutureExt;
+    use futures::channel::mpsc::{Sender, channel};
+    use futures::channel::oneshot::channel as oneshot_channel;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    const TARGET: &str = "T-1914";
+    const SESSION: &str = "S-1914";
+
+    struct Rig {
+        handler: Handler,
+        tx: Sender<HandlerMessage>,
+        from_handler: DuplexStream,
+        to_handler: DuplexStream,
+        inbox: Vec<u8>,
+        clock: ManualClock,
+        pipe: PipeContext,
+        /// How the handler ended, if it did: `None` inside for a clean end.
+        ended: Option<Option<PipeClosed>>,
+    }
+
+    impl Rig {
+        fn new(config: HandlerConfig) -> Self {
+            let (conn_w, from_handler) = tokio::io::duplex(1 << 16);
+            let (to_handler, conn_r) = tokio::io::duplex(1 << 16);
+            let clock = ManualClock::new();
+            let shared: Arc<dyn LifecycleClock> = Arc::new(clock.clone());
+            let driver = Arc::new(futures::task::AtomicWaker::new());
+            let budget = config.request_timeout;
+            let conn = Connection::<CdpEventMessage>::pipe(
+                conn_r,
+                conn_w,
+                PipeSettings {
+                    clock: shared.clone(),
+                    default_timeout: budget,
+                    driver: driver.clone(),
+                },
+            )
+            .expect("pipe connection");
+            let pipe = PipeContext {
+                clock: shared,
+                budget,
+                driver,
+            };
+            let (tx, rx) = channel(8);
+            let handler = Handler::new_pipe(conn, rx, config, pipe.clone()).expect("pipe handler");
+            Self {
+                handler,
+                tx,
+                from_handler,
+                to_handler,
+                inbox: Vec::new(),
+                clock,
+                pipe,
+                ended: None,
+            }
+        }
+
+        /// Let the handler run until it has nothing left to do; the calls it wrote meanwhile.
+        fn turn(&mut self) -> Vec<Value> {
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut calls = Vec::new();
+            for _ in 0..16 {
+                if self.ended.is_none() {
+                    match Pin::new(&mut self.handler).poll_next(&mut cx) {
+                        Poll::Pending | Poll::Ready(Some(Ok(()))) => {}
+                        Poll::Ready(None) => self.ended = Some(None),
+                        Poll::Ready(Some(Err(CdpError::Pipe(PipeError::Closed(reason))))) => {
+                            self.ended = Some(Some(reason))
+                        }
+                        Poll::Ready(Some(Err(err))) => panic!("the handler failed: {err}"),
+                    }
+                }
+                let mut buf = [0u8; 4096];
+                while let Some(Ok(n @ 1..)) = self.from_handler.read(&mut buf).now_or_never() {
+                    self.inbox.extend_from_slice(&buf[..n]);
+                }
+                while let Some(end) = self.inbox.iter().position(|b| *b == 0) {
+                    let frame: Vec<u8> = self.inbox.drain(..=end).collect();
+                    calls.push(serde_json::from_slice(&frame[..end]).expect("a JSON call"));
+                }
+            }
+            calls
+        }
+
+        fn send(&mut self, msg: Value) {
+            let mut bytes = serde_json::to_vec(&msg).expect("JSON");
+            bytes.push(0);
+            self.to_handler
+                .write_all(&bytes)
+                .now_or_never()
+                .expect("room in the pipe")
+                .expect("written");
+        }
+
+        fn reply(&mut self, call: &Value, result: Value) {
+            let mut msg = json!({ "id": call["id"], "result": result });
+            if let Some(session) = call.get("sessionId") {
+                msg["sessionId"] = session.clone();
+            }
+            self.send(msg);
+        }
+
+        /// Answer target discovery, the handler's first command.
+        fn discover(&mut self) {
+            let calls = self.turn();
+            let discover = the(&calls, "Target.setDiscoverTargets");
+            self.reply(&discover, json!({}));
+            assert!(self.turn().is_empty());
+        }
+
+        /// Announce the page target, as Chrome does on discovery or for `Target.createTarget`.
+        fn target_created(&mut self) {
+            self.send(json!({ "method": "Target.targetCreated",
+                "params": { "targetInfo": target_info(false) } }));
+        }
+
+        /// Answer the page's attach with its session, its `Target.attachedToTarget` first.
+        fn attached(&mut self, attach: &Value) {
+            self.attached_as(attach, SESSION);
+        }
+
+        fn attached_as(&mut self, attach: &Value, session: &str) {
+            self.send(json!({ "method": "Target.attachedToTarget", "params": {
+                "sessionId": session, "targetInfo": target_info(true),
+                "waitingForDebugger": false } }));
+            self.reply(attach, json!({ "sessionId": session }));
+        }
+    }
+
+    fn target_info(attached: bool) -> Value {
+        json!({ "targetId": TARGET, "type": "page", "title": "", "url": "about:blank",
+            "attached": attached, "canAccessOpener": false })
+    }
+
+    fn frame_tree() -> Value {
+        json!({ "frameTree": { "frame": {
+            "id": "F-1914", "loaderId": "L-1914", "url": "about:blank",
+            "domainAndRegistry": "", "securityOrigin": "null", "mimeType": "text/html",
+            "secureContextType": "InsecureScheme",
+            "crossOriginIsolatedContextType": "NotIsolated", "gatedAPIFeatures": [] } } })
+    }
+
+    /// The one call to `method` among `calls`.
+    fn the(calls: &[Value], method: &str) -> Value {
+        let found: Vec<&Value> = calls.iter().filter(|c| c["method"] == method).collect();
+        match found.as_slice() {
+            [call] => (*call).clone(),
+            _ => panic!(
+                "expected one {method}, the handler wrote {:?}",
+                calls.iter().map(|c| &c["method"]).collect::<Vec<_>>()
+            ),
+        }
+    }
+
+    /// Gap 3. A page's initialization runs for the `new_page` caller waiting on it: once that
+    /// caller's lifecycle has ended, no further initialization command goes out, though each step
+    /// on its own would still be within its budget. The page the caller gave up on is closed, and
+    /// the connection is kept.
+    #[test]
+    fn no_init_command_is_sent_after_the_new_page_caller_expired() {
+        let budget = Duration::from_secs(30);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+
+        let caller = rig.pipe.start(None);
+        let deadline = caller.deadline();
+        let (page_tx, mut page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(caller),
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+
+        // The first step is answered half-way through the caller's budget, so the second is
+        // stamped then: on a per-step budget it outlives the caller.
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+        rig.clock.advance(budget / 2);
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let second = the(&calls, "Page.getFrameTree");
+
+        rig.clock.advance(budget / 2 + Duration::from_millis(1));
+        assert!(rig.clock.now() > deadline, "the caller has expired");
+        let mut after = rig.turn();
+        rig.reply(&second, frame_tree());
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let on_page: Vec<&Value> = after
+            .iter()
+            .filter(|c| c["sessionId"] == SESSION)
+            .map(|c| &c["method"])
+            .collect();
+        assert!(
+            on_page.is_empty(),
+            "no initialization command after the caller's deadline; sent {on_page:?}"
+        );
+        the(&after, "Target.closeTarget");
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+    }
+
+    /// Gap 4. A cold start: the first page, adopted (nothing waits on it), and one of its setup
+    /// steps is answered long after the per-command budget, as Chrome does while it loads a large
+    /// profile or its first navigation. The step is setup, not a caller's command: it is bounded
+    /// by the setup budget, and the connection is kept and the setup goes on.
+    #[test]
+    fn a_setup_step_answered_after_the_command_budget_keeps_the_connection() {
+        let budget = Duration::from_millis(100);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        rig.clock.advance(budget * 10);
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the step is on the wire"
+        );
+        assert_eq!(rig.ended, None, "a slow setup step keeps the connection");
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        the(&calls, "Page.getFrameTree");
+        assert_eq!(rig.ended, None);
+    }
+
+    /// Gap 4, the setup's first step: a page's attach answered after the per-command budget keeps
+    /// the connection too, and the page's initialization follows.
+    #[test]
+    fn a_slow_attach_on_a_cold_start_keeps_the_connection() {
+        let budget = Duration::from_millis(100);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+
+        rig.clock.advance(budget * 10);
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the attach is on the wire"
+        );
+        assert_eq!(rig.ended, None, "a slow attach keeps the connection");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        the(&calls, "Page.enable");
+        assert_eq!(rig.ended, None);
+    }
+
+    /// Gap 3, recovery. A new page whose first initialization lost its session is re-attached in
+    /// place, its `new_page` caller still waiting. That caller expiring during the re-attach's
+    /// chain must not turn into a failed re-attach: that tears the new session down and attaches
+    /// again, sending more after the caller left, not less. The recovery goes on as it did before
+    /// #1914 (a residual: a recovering page is not bound by its caller).
+    #[test]
+    fn a_new_page_caller_expiring_during_a_recovery_does_not_restart_it() {
+        const RECOVERED: &str = "S-1914-2";
+        let budget = Duration::from_secs(30);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            // The re-attach's step outlives the caller, so the caller's end is all that changes.
+            setup_timeout: budget * 4,
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let (page_tx, _page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(rig.pipe.start(None)),
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        // The first session ends mid-initialization; its step is answered after, as the pipe
+        // needs, and the target re-attaches on a new session.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": SESSION, "targetId": TARGET } }));
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let reattach = the(&calls, "Target.attachToTarget");
+        rig.attached_as(&reattach, RECOVERED);
+        let calls = rig.turn();
+        let step = the(&calls, "Page.enable");
+        assert_eq!(step["sessionId"], RECOVERED);
+
+        rig.clock.advance(budget + Duration::from_millis(1));
+        let mut after = rig.turn();
+        rig.reply(&step, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let teardown: Vec<&Value> = after
+            .iter()
+            .map(|c| &c["method"])
+            .filter(|m| *m == "Target.detachFromTarget" || *m == "Target.attachToTarget")
+            .collect();
+        assert!(
+            teardown.is_empty(),
+            "the recovery is not torn down and restarted; sent {teardown:?}"
+        );
+        let next = the(&after, "Page.getFrameTree");
+        assert_eq!(next["sessionId"], RECOVERED);
+    }
+
+    /// Create a page for `caller` and run it up to its first setup step on the wire; that step.
+    fn page_on_the_wire(
+        rig: &mut Rig,
+        caller: CallContext,
+    ) -> (Value, futures::channel::oneshot::Receiver<Result<Page>>) {
+        let (page_tx, page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                caller,
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        let create = the(&calls, "Target.createTarget");
+        rig.target_created();
+        rig.reply(&create, json!({ "targetId": TARGET }));
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        (the(&calls, "Page.enable"), page_rx)
+    }
+
+    /// Gap 3 with gap 4's budgets (review R1 F1). The caller's per-command budget is shorter than
+    /// the setup budget, and its page's setup step is still on the wire when the caller expires.
+    /// The close of the page it gave up on waits behind that step, which is answered after the
+    /// per-command budget has passed again but within the setup budget. The close still goes out:
+    /// the tab the caller gave up on is not left open.
+    #[test]
+    fn the_close_of_a_page_its_caller_gave_up_on_waits_out_a_slow_setup_step() {
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let (first, mut page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        rig.clock.advance(budget + Duration::from_millis(1));
+        let mut after = rig.turn();
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+        rig.clock.advance_to(Duration::from_secs(25));
+        after.extend(rig.turn());
+        rig.reply(&first, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        the(&after, "Target.closeTarget");
+    }
+
+    /// Gap 4 the other way (review R1 F4). The setup budget is a floor, not a cap: a caller who
+    /// configured a per-command budget longer than the setup budget gives its setup steps that
+    /// budget too, as before #1914. A step answered after the setup budget but within the
+    /// per-command one keeps the connection, and the setup goes on.
+    #[test]
+    fn a_setup_step_gets_a_longer_command_budget_too() {
+        let budget = Duration::from_secs(120);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        rig.clock.advance(Duration::from_secs(60));
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the step is on the wire"
+        );
+        assert_eq!(
+            rig.ended, None,
+            "a step within the command budget keeps the connection"
+        );
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        the(&calls, "Page.getFrameTree");
+        assert_eq!(rig.ended, None);
+    }
+
+    /// Gap 3, the cancel (review R1 F5). The common way a `new_page` caller stops waiting is not
+    /// its deadline but its future being dropped: its `CancelGuard` cancels its lifecycle, which
+    /// also wakes the handler. With no time passing at all, no further initialization command
+    /// goes out, the page is closed, and the connection is kept.
+    #[test]
+    fn a_new_page_caller_that_is_dropped_stops_the_initialization() {
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let guard = crate::cmd::lifecycle::CancelGuard::new(caller.clone());
+        let (first, page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        drop(guard);
+        drop(page_rx);
+        let mut after = rig.turn();
+        rig.reply(&first, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let on_page: Vec<&Value> = after
+            .iter()
+            .filter(|c| c["sessionId"] == SESSION)
+            .map(|c| &c["method"])
+            .collect();
+        assert!(
+            on_page.is_empty(),
+            "no initialization command after the caller was dropped; sent {on_page:?}"
+        );
+        the(&after, "Target.closeTarget");
+    }
 }

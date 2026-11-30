@@ -152,6 +152,9 @@ pub struct Target {
     wait_for_frame_navigation: Vec<Sender<ArcHttpRequest>>,
     /// The sender who requested the page.
     initiator: Option<Sender<Result<Page>>>,
+    /// The lifecycle of the `new_page` caller behind `initiator`, if it carries one (a pipe
+    /// page's): the first initialization runs only while that caller still waits (#1914 gap 3).
+    initiator_ctx: crate::cmd::CallContext,
     /// An `iframe` target auto-attached under another target's session (an out-of-process
     /// frame), bound to the session it came with ([`Target::new_child`]).
     child: bool,
@@ -211,6 +214,7 @@ impl Target {
             queued_events: Default::default(),
             event_listeners: Default::default(),
             initiator: None,
+            initiator_ctx: Default::default(),
             browser_context,
             child: false,
             desired_attached: true,
@@ -417,7 +421,7 @@ impl Target {
     /// all (codex R9, R10): its session stays, and a `reattach_target` that
     /// waited for a replacement gets it, once initialized. Returns whether
     /// the target must be polled again (its initialization restarts).
-    pub(crate) fn on_detach_failed(&mut self, session: &str, decision: u64) -> bool {
+    pub(crate) fn on_detach_failed(&mut self, session: &str, decision: u64, now: Instant) -> bool {
         if !self.detach_pending
             || decision != self.detach_decision
             || self.session_id.as_ref().map(|s| s.as_ref()) != Some(session)
@@ -433,7 +437,8 @@ impl Target {
             // fresh one, as the caller's re-attach: the old session's answers
             // and events are then filtered by session, the utility world is
             // created again, and a recovery stays a recovery.
-            self.begin_reattach(Instant::now(), true);
+            // `now` is the handler's clock, the domain `recoveries` is counted in (#1914 gap 1)
+            self.begin_reattach(now, true);
             return true;
         }
         if self.is_initialized() {
@@ -1057,7 +1062,17 @@ impl Target {
             // can only poll pages, and the frames auto-attached under them
             return None;
         }
+        // A navigation waiter whose caller went away (its future was dropped, e.g. at its
+        // deadline) leaves no state behind (#1914 gap 2). Sending to it would be a no-op anyway.
+        self.wait_for_frame_navigation
+            .retain(|tx| !tx.is_canceled());
         if self.init_state.commands_mut().is_some() {
+            if self.initiator_gone(now) {
+                // The caller this initialization runs for stopped waiting: nothing more of it is
+                // sent, and the page it would have handed over is closed (#1914 gap 3).
+                let ev = self.fail_initialization(CdpError::Timeout, now);
+                return self.continue_after_failure(ev, cx, now);
+            }
             if let Some((_method, err)) = self.init_error.take() {
                 let ev = self.fail_initialization(CdpError::Chrome(err), now);
                 return self.continue_after_failure(ev, cx, now);
@@ -1354,10 +1369,55 @@ impl Target {
         }
     }
 
+    /// Running its initialization chain: a request it yields now is a setup step (#1914 gap 4).
+    pub(crate) fn is_initializing(&self) -> bool {
+        self.init_state.is_initializing()
+    }
+
+    /// Whether this is a page whose initialization failed and is being closed. The one request
+    /// such a page still issues is its `Target.closeTarget` (`fail_initialization`): a non-child
+    /// `Closing` target polls to nothing else.
+    pub(crate) fn is_closing_page(&self) -> bool {
+        matches!(self.init_state, TargetInit::Closing) && !self.child
+    }
+
     /// Set the sender half of the channel who requested the creation of this
     /// target
     pub fn set_initiator(&mut self, tx: Sender<Result<Page>>) {
         self.initiator = Some(tx);
+    }
+
+    /// [`Target::set_initiator`] for a caller whose lifecycle bounds the initialization it waits
+    /// on (#1914 gap 3): once that lifecycle has ended, no further initialization command is
+    /// issued. The command on the wire keeps a handler-owned lifecycle, so a caller that expires
+    /// or is dropped mid-initialization does not end a pipe connection.
+    pub(crate) fn set_initiator_with(
+        &mut self,
+        tx: Sender<Result<Page>>,
+        ctx: crate::cmd::CallContext,
+    ) {
+        self.initiator = Some(tx);
+        self.initiator_ctx = ctx;
+    }
+
+    /// Whether the caller waiting on this target's first initialization has stopped waiting: its
+    /// lifecycle expired or was cancelled, on the handler's clock. Only a pipe page's caller
+    /// carries a lifecycle; a WebSocket page's never stops its initialization here.
+    ///
+    /// Not during a re-attach: a failed re-attach does not stop, it detaches its session and
+    /// attaches again, so ending one here would send more after the caller left, not less. A
+    /// recovering page goes on as before #1914, unbound by its caller (a residual).
+    fn initiator_gone(&self, now: Instant) -> bool {
+        #[cfg(feature = "pipe-transport")]
+        if self.initiator.is_some() && !self.reattaching {
+            return self
+                .initiator_ctx
+                .lifecycle
+                .as_ref()
+                .is_some_and(|lifecycle| !lifecycle.is_live(now));
+        }
+        let _ = now;
+        false
     }
 
     pub(crate) fn page_init_commands(timeout: Duration, stealth_mode: bool) -> CommandChain {
@@ -1393,7 +1453,8 @@ impl Target {
 #[derive(Debug, Clone)]
 pub struct TargetConfig {
     pub ignore_https_errors: bool,
-    ///  Request timeout to use
+    ///  Request timeout to use: the window of one step of the initialization chain. On a pipe
+    ///  connection the handler sets it to its `setup_timeout` (#1914 gap 4).
     pub request_timeout: Duration,
     pub viewport: Option<Viewport>,
     pub request_intercept: bool,
@@ -2503,7 +2564,7 @@ mod session_recovery_tests {
         t.reattach(Instant::now(), tx);
         {
             let d = t.detach_decision;
-            t.on_detach_failed("S1", d);
+            t.on_detach_failed("S1", d, Instant::now());
         } // Browser::detach_target's detach failed
         match rx.try_recv() {
             Ok(Some(Ok(page))) => assert_eq!(page.session_id().as_ref(), "S1"),
@@ -2542,7 +2603,10 @@ mod session_recovery_tests {
         t.reattach(Instant::now(), tx);
         {
             let d = t.detach_decision;
-            assert!(t.on_detach_failed("S1", d), "the restart needs a poll");
+            assert!(
+                t.on_detach_failed("S1", d, Instant::now()),
+                "the restart needs a poll"
+            );
         } // the detach failed
         assert!(
             matches!(rx.try_recv(), Ok(None)),
@@ -2574,22 +2638,22 @@ mod session_recovery_tests {
         t.set_desired_attached(false);
         let second = t.begin_detach().unwrap().1; // the overlapping second call
         t.on_session_lost(Instant::now()); // the first detach landed
-        t.on_detach_failed("S1", second); // the second failed
+        t.on_detach_failed("S1", second, Instant::now()); // the second failed
         assert!(!t.desired_attached(), "the successful detach was undone");
         assert!(cx_poll(&mut t).is_none(), "nothing re-attaches it");
         assert!(!t.wants_revival(), "discovery must not revive it either");
         // A failure for the CURRENT pending detach still rolls back.
         let mut u = initialized("S1");
         let first = u.begin_detach().unwrap().1;
-        u.on_detach_failed("S9", first);
+        u.on_detach_failed("S9", first, Instant::now());
         assert!(!u.desired_attached(), "a different session's failure");
         let newer = u.begin_detach().unwrap().1;
-        u.on_detach_failed("S1", first);
+        u.on_detach_failed("S1", first, Instant::now());
         assert!(
             !u.desired_attached(),
             "an older decision's failure (codex R10)"
         );
-        u.on_detach_failed("S1", newer);
+        u.on_detach_failed("S1", newer, Instant::now());
         assert!(u.desired_attached());
     }
 
@@ -2621,7 +2685,7 @@ mod session_recovery_tests {
         assert!(matches!(cx_poll(&mut t), Some(TargetEvent::Request(_))));
         let decision = t.begin_detach().unwrap().1;
         assert!(
-            t.on_detach_failed("S1", decision),
+            t.on_detach_failed("S1", decision, Instant::now()),
             "the restart needs a poll"
         );
         assert!(
@@ -2658,5 +2722,37 @@ mod session_recovery_tests {
         assert!(t.is_initialized());
         t.set_desired_attached(false);
         assert!(matches!(rx.try_recv(), Ok(Some(Err(_)))));
+    }
+}
+
+#[cfg(test)]
+mod navigation_waiter_tests_1914 {
+    //! screen-play-rs#1914 gap 2: a navigation waiter whose caller went away leaves no state in
+    //! the target after one poll.
+    use super::*;
+    use std::task::Context;
+
+    #[test]
+    fn a_dropped_navigation_waiter_is_pruned_on_the_next_poll() {
+        let info: TargetInfo = serde_json::from_value(serde_json::json!({
+            "targetId": "T1", "type": "page", "title": "", "url": "about:blank",
+            "attached": false, "canAccessOpener": false
+        }))
+        .unwrap();
+        let mut t = Target::new(info, TargetConfig::default(), BrowserContext::default());
+        t.set_session_id(SessionId::from("S1".to_string()));
+        let (live_tx, _live_rx) = futures::channel::oneshot::channel();
+        let (dropped_tx, dropped_rx) = futures::channel::oneshot::channel();
+        t.wait_for_frame_navigation.push(live_tx);
+        t.wait_for_frame_navigation.push(dropped_tx);
+        drop(dropped_rx);
+
+        let waker = futures::task::noop_waker();
+        let _ = t.poll(&mut Context::from_waker(&waker), Instant::now());
+        assert_eq!(
+            t.wait_for_frame_navigation.len(),
+            1,
+            "only the waiter whose caller is still there is kept"
+        );
     }
 }

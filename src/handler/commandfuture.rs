@@ -81,6 +81,7 @@ pub(crate) struct PipeCall<T> {
     session: Option<SessionId>,
     tx: Option<oneshot::Sender<Result<Response>>>,
     started: Option<Started>,
+    shared: Option<SharedLifecycle>,
 }
 
 #[cfg(feature = "pipe-transport")]
@@ -117,9 +118,31 @@ impl<T: Command> CommandFuture<T> {
                 session,
                 tx: Some(tx),
                 started: None,
+                shared: None,
             })),
             _marker: PhantomData,
         }
+    }
+}
+
+/// The lifecycle a pipe page's command stamps at its first poll, shared with a follow-up stage
+/// of the same call (`HttpFuture`'s navigation wait, #1914 gap 2): the connection's clock and the
+/// command's lifecycle, whose deadline that stage inherits.
+#[cfg(feature = "pipe-transport")]
+pub(crate) type SharedLifecycle = std::sync::Arc<
+    std::sync::OnceLock<(
+        std::sync::Arc<dyn crate::cmd::lifecycle::LifecycleClock>,
+        std::sync::Arc<crate::cmd::lifecycle::CommandLifecycle>,
+    )>,
+>;
+
+#[cfg(feature = "pipe-transport")]
+impl<T> CommandFuture<T> {
+    /// A slot this command fills when its first poll stamps its lifecycle. `None` for a
+    /// WebSocket page's command.
+    pub(crate) fn share_lifecycle(&mut self) -> Option<SharedLifecycle> {
+        let pipe = self.pipe.as_mut()?;
+        Some(pipe.shared.get_or_insert_with(Default::default).clone())
     }
 }
 
@@ -141,6 +164,9 @@ where
                 // First poll: stamp, then serialize, checking the budget on both sides of it.
                 let lifecycle = pipe.ctx.start(pipe.timeout);
                 let sleep = pipe.ctx.clock.sleep_until(lifecycle.deadline());
+                if let Some(shared) = &pipe.shared {
+                    let _ = shared.set((pipe.ctx.clock.clone(), lifecycle.clone()));
+                }
                 pipe.started = Some(Started {
                     lifecycle: lifecycle.clone(),
                     guard: CancelGuard::new(lifecycle.clone()),

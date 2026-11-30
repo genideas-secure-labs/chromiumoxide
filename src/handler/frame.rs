@@ -374,8 +374,10 @@ impl FrameManager {
                 )));
             }
         } else if let Some((req, watcher)) = self.pending_navigations.pop_front() {
-            // queue in the next navigation that is must be fulfilled until `deadline`
-            let deadline = Instant::now() + req.timeout;
+            // queue in the next navigation that is must be fulfilled until `deadline`; stamped on
+            // the `now` the handler passed in (its clock: a pipe connection's injected clock), the
+            // same clock the check above compares against (#1914 gap 1)
+            let deadline = now + req.timeout;
             self.navigation = Some((watcher, deadline));
             return Some(FrameEvent::NavigationRequest(req.id, req.req));
         }
@@ -760,5 +762,66 @@ impl AsRef<str> for LifecycleEvent {
             LifecycleEvent::NetworkIdle => "networkIdle",
             LifecycleEvent::NetworkAlmostIdle => "networkAlmostIdle",
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_domain_tests_1914 {
+    use super::*;
+
+    /// A frame manager with one main frame that has not loaded yet, so a navigation to it stays
+    /// pending until its deadline.
+    fn manager_with_main_frame() -> FrameManager {
+        let mut fm = FrameManager::new(Duration::from_secs(30));
+        let id = FrameId::from("main-1914".to_string());
+        fm.frames.insert(id.clone(), Frame::new(id.clone()));
+        fm.main_frame = Some(id);
+        fm
+    }
+
+    fn timed_out(event: &Option<FrameEvent>) -> bool {
+        matches!(
+            event,
+            Some(FrameEvent::NavigationResult(Err(
+                NavigationError::Timeout { .. }
+            )))
+        )
+    }
+
+    /// screen-play-rs#1914 gap 1: the navigation deadline is stamped on the clock the handler
+    /// polls with, not on the wall clock. The handler's clock here stands an hour ahead of the
+    /// wall clock; a deadline stamped on the wall clock would already be an hour in the past.
+    #[test]
+    fn a_navigation_times_out_at_the_deadline_of_the_clock_it_is_polled_with() {
+        let mut fm = manager_with_main_frame();
+        let timeout = Duration::from_secs(30);
+        let mut req = FrameNavigationRequest::new(
+            NavigationId(1),
+            Request::new(
+                "Page.navigate".into(),
+                serde_json::json!({"url": "about:blank"}),
+            ),
+        );
+        req.timeout = timeout;
+        fm.goto(req);
+
+        let t0 = Instant::now() + Duration::from_secs(3600);
+        assert!(
+            matches!(
+                fm.poll(t0),
+                Some(FrameEvent::NavigationRequest(NavigationId(1), _))
+            ),
+            "the queued navigation is sent on the first poll"
+        );
+        let just_before = fm.poll(t0 + timeout - Duration::from_millis(1));
+        assert!(
+            !timed_out(&just_before),
+            "1 ms before the handler-clock deadline the navigation is still waiting, got {just_before:?}"
+        );
+        let after = fm.poll(t0 + timeout + Duration::from_millis(1));
+        assert!(
+            timed_out(&after),
+            "1 ms after the handler-clock deadline the navigation times out, got {after:?}"
+        );
     }
 }

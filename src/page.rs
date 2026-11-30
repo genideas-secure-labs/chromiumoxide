@@ -360,6 +360,10 @@ impl Page {
     /// This is necessary after an interaction with the page that may trigger a
     /// navigation (`click`, `press_key`) in order to wait until the new browser
     /// page is loaded
+    ///
+    /// On a pipe connection the wait ends with [`CdpError::Timeout`] once the configured request
+    /// budget has passed since its first poll. On a WebSocket connection it has no bound of its
+    /// own: bound it yourself (e.g. with `tokio::time::timeout`).
     pub async fn wait_for_navigation_response(&self) -> Result<ArcHttpRequest> {
         self.inner.wait_for_navigation().await
     }
