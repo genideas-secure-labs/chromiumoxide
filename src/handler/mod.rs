@@ -2632,12 +2632,13 @@ mod setup_lifecycle_tests_1914 {
         );
     }
 
-    /// spr#2024 F13, review R2 F5. A session nothing waits for (here, a second session announced
-    /// for a page that already has one) is detached by the handler itself. Refused at admission by
-    /// a full queue, that detach is kept and sent once there is room, or the stray session stays
-    /// alive in Chrome.
+    /// spr#2024 F13, review R3 F7. A session nothing waits for (here, a second session announced
+    /// for a page that already has one) is refused while the queue is full and the page's own
+    /// setup step is on the wire. When that step is answered, the slot it frees goes to the page's
+    /// next step: the page goes on, and is not closed. The stray session's detach is refused and
+    /// not kept (review R2 F5 is left open: keeping it took that slot and closed the page).
     #[test]
-    fn a_stray_sessions_detach_refused_by_a_full_queue_is_sent_once_it_drains() {
+    fn a_stray_session_refused_on_a_full_queue_does_not_close_the_page() {
         const STRAY: &str = "S-1914-stray";
         let mut rig = Rig::new(HandlerConfig {
             request_timeout: Duration::from_secs(10),
@@ -2662,11 +2663,15 @@ mod setup_lifecycle_tests_1914 {
         rig.reply(&first, json!({}));
         after.extend(drain(&mut rig));
         assert_eq!(rig.ended, None, "the connection is kept");
-        assert_eq!(
-            detaches_of(&after, STRAY).len(),
-            1,
-            "the stray session {STRAY} is detached once; the handler wrote {:?}",
-            methods(&after)
+        let mut written = methods(&after);
+        written.dedup();
+        assert!(
+            after.iter().any(|c| c["method"] == "Page.getFrameTree"),
+            "the page's next setup step went out; the handler wrote {written:?}"
+        );
+        assert!(
+            !after.iter().any(|c| c["method"] == "Target.closeTarget"),
+            "the page was not closed; the handler wrote {written:?}"
         );
     }
 }
