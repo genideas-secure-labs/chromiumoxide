@@ -166,9 +166,11 @@ pub struct Handler {
     /// The pipe connection ended and every waiter was settled: `None` from now on.
     #[cfg(feature = "pipe-transport")]
     ended: bool,
-    /// Pages whose `Target.closeTarget` the pipe refused at admission (its queue was full): sent
-    /// again once there is room, so the tab a caller gave up on is not left open (spr#2024 F13).
-    refused_closes: Vec<TargetId>,
+    /// A target's teardown requests the pipe refused at admission (its queue was full), kept as
+    /// they were and sent again once there is room (spr#2024 F13): a failed page's
+    /// `Target.closeTarget`, so the tab a caller gave up on is not left open, and a failed
+    /// re-attach's `Target.detachFromTarget`, so its session is not left alive in Chrome.
+    refused_teardowns: Vec<(TargetId, CdpRequest)>,
 }
 
 impl Handler {
@@ -232,7 +234,7 @@ impl Handler {
             sessions: Default::default(),
             conn,
             evict_command_timeout: PeriodicJob::new(config.request_timeout),
-            refused_closes: Vec::new(),
+            refused_teardowns: Vec::new(),
             next_navigation_id: 0,
             config,
             event_listeners: Default::default(),
@@ -589,32 +591,30 @@ impl Handler {
         Ok(())
     }
 
-    /// Send again each failed page's close the pipe refused at admission (spr#2024 F13), once per
-    /// pass and under the setup budget, as its first attempt had. One still refused waits for the
-    /// next pass; one whose target is gone (destroyed) or no longer closing is dropped. Whether any
-    /// was sent.
-    fn retry_refused_closes(&mut self, now: Instant) -> bool {
-        if self.refused_closes.is_empty() {
+    /// Send again each teardown request the pipe refused at admission (spr#2024 F13), oldest
+    /// first, under the setup budget as its first attempt had. Called at the top of each pass,
+    /// before callers' messages are drained, so the oldest refused teardown gets the slot an answer
+    /// freed. One still refused waits for the next pass. One whose target is gone is dropped (its
+    /// sessions went with it), and so is a close whose target is no longer closing (an explicit
+    /// re-attach took it over). Whether any was sent.
+    fn retry_refused_teardowns(&mut self, now: Instant) -> bool {
+        if self.refused_teardowns.is_empty() {
             return false;
         }
+        let close = CloseTargetParams::IDENTIFIER;
         let mut sent = false;
-        for target_id in std::mem::take(&mut self.refused_closes) {
-            let Some(req) = self
+        for (target_id, req) in std::mem::take(&mut self.refused_teardowns) {
+            let wanted = self
                 .targets
                 .get(&target_id)
-                .filter(|t| t.is_closing_page())
-                .map(|t| t.close_request())
-            else {
+                .is_some_and(|t| req.method != close || t.is_closing_page());
+            if !wanted {
                 continue;
-            };
+            }
             let ctx = self.setup_ctx();
-            if self
-                .submit_internal_command(target_id.clone(), req, None, now, ctx)
-                .is_ok()
-            {
-                sent = true;
-            } else {
-                self.refused_closes.push(target_id);
+            match self.submit_internal_command(target_id.clone(), req.clone(), None, now, ctx) {
+                Ok(()) => sent = true,
+                Err(_) => self.refused_teardowns.push((target_id, req)),
             }
         }
         sent
@@ -1453,6 +1453,9 @@ impl Stream for Handler {
 
         loop {
             let now = pin.clock_now();
+            // The oldest refused teardown first, before callers' messages can take the slot an
+            // answer freed (spr#2024 F13, review R1 F2).
+            let retried = pin.retry_refused_teardowns(now);
             // temporary pinning of the browser receiver should be safe as we are pinning
             // through the already pinned self. with the receivers we can also
             // safely ignore exhaustion as those are fused.
@@ -1470,11 +1473,14 @@ impl Stream for Handler {
                                 // A step of the target's initialization chain is setup, and so is
                                 // a failed page's close: it queues behind the setup step still on
                                 // the wire, so a shorter budget could retire it unsent and leave
-                                // the tab open (#1914 review R1 F1). So is a failed re-attach's
-                                // detach of its session, the one detach a target sends on the
-                                // browser's own session: retired unsent, it would leave that
-                                // session alive in Chrome (spr#2024 F13 (2); not reached on a pipe
-                                // today, aligned as a precaution).
+                                // the tab open (#1914 review R1 F1). So is a detach a target sends
+                                // on the browser's own session: a failed re-attach's detach of the
+                                // session it held (and a service worker's, when its page has no
+                                // session at that moment). Retired unsent, the first would leave
+                                // that session alive in Chrome. That retirement is not reached on a
+                                // pipe by the routes checked (spr#2024); the setup budget is a
+                                // precaution. Refused at admission, the detach is reached, and it is
+                                // kept and sent again like the close (spr#2024 F13 (2)).
                                 let session_teardown = req.method
                                     == crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER
                                     && req.session_id.is_none();
@@ -1486,6 +1492,8 @@ impl Stream for Handler {
                                 } else {
                                     pin.internal_ctx()
                                 };
+                                let teardown = target.is_closing_page() || session_teardown;
+                                let kept = teardown.then(|| req.clone());
                                 if let Err(err) = pin.submit_internal_command(
                                     target.target_id().clone(),
                                     req,
@@ -1495,11 +1503,13 @@ impl Stream for Handler {
                                 ) {
                                     // Refused before any byte was written: the target's
                                     // initialization fails now instead of waiting for an answer
-                                    // that cannot come. A failed page's close is kept and sent
-                                    // again once there is room (spr#2024 F13).
+                                    // that cannot come. A teardown (a failed page's close, a failed
+                                    // re-attach's detach) is kept and sent again once there is
+                                    // room (spr#2024 F13).
                                     if pin.is_pipe() {
-                                        if target.is_closing_page() {
-                                            pin.refused_closes.push(target.target_id().clone());
+                                        if let Some(req) = kept {
+                                            pin.refused_teardowns
+                                                .push((target.target_id().clone(), req));
                                         } else {
                                             target.on_internal_refused(&method, &err);
                                         }
@@ -1563,10 +1573,7 @@ impl Stream for Handler {
                 }
             }
 
-            let mut done = true;
-            if pin.retry_refused_closes(now) {
-                done = false;
-            }
+            let mut done = !retried;
             // On a pipe, how many messages this pass may still read before yielding, so a flood
             // of events cannot keep the task from its sweeps (and other tasks) forever.
             let mut read_budget = PIPE_READ_BUDGET;
