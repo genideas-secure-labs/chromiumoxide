@@ -2250,8 +2250,14 @@ mod setup_lifecycle_tests_1914 {
         let first = the(&calls, "Page.enable");
 
         rig.clock.advance(Duration::from_secs(60));
-        assert!(rig.turn().is_empty(), "nothing is sent while the step is on the wire");
-        assert_eq!(rig.ended, None, "a step within the command budget keeps the connection");
+        assert!(
+            rig.turn().is_empty(),
+            "nothing is sent while the step is on the wire"
+        );
+        assert_eq!(
+            rig.ended, None,
+            "a step within the command budget keeps the connection"
+        );
         rig.reply(&first, json!({}));
         let calls = rig.turn();
         the(&calls, "Page.getFrameTree");
