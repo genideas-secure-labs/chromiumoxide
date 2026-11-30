@@ -2257,4 +2257,38 @@ mod setup_lifecycle_tests_1914 {
         the(&calls, "Page.getFrameTree");
         assert_eq!(rig.ended, None);
     }
+
+    /// Gap 3, the cancel (review R1 F5). The common way a `new_page` caller stops waiting is not
+    /// its deadline but its future being dropped: its `CancelGuard` cancels its lifecycle, which
+    /// also wakes the handler. With no time passing at all, no further initialization command
+    /// goes out, the page is closed, and the connection is kept.
+    #[test]
+    fn a_new_page_caller_that_is_dropped_stops_the_initialization() {
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let guard = crate::cmd::lifecycle::CancelGuard::new(caller.clone());
+        let (first, page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        drop(guard);
+        drop(page_rx);
+        let mut after = rig.turn();
+        rig.reply(&first, json!({}));
+        after.extend(rig.turn());
+
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let on_page: Vec<&Value> = after
+            .iter()
+            .filter(|c| c["sessionId"] == SESSION)
+            .map(|c| &c["method"])
+            .collect();
+        assert!(
+            on_page.is_empty(),
+            "no initialization command after the caller was dropped; sent {on_page:?}"
+        );
+        the(&after, "Target.closeTarget");
+    }
 }
