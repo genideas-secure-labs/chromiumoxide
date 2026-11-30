@@ -1008,16 +1008,21 @@ impl Target {
             // that lends one tab ends its whole attachment on it.
             return None;
         }
+        Some(TargetEvent::Request(self.close_request()))
+    }
+
+    /// The `Target.closeTarget` of a page whose first initialization failed. Sent on the browser's
+    /// own session, by target id: the page's session may be the thing that failed (`Session with
+    /// given id not found`), and Chrome would refuse the close on it too, leaving the tab open and
+    /// this target stuck Closing (codex). The handler sends it again from here when the pipe
+    /// refused it at admission (spr#2024 F13).
+    pub(crate) fn close_request(&self) -> Request {
         let close_target = CloseTargetParams::new(self.info.target_id.clone());
-        // Sent on the browser's own session, by target id: the page's session
-        // may be the thing that failed (`Session with given id not found`),
-        // and Chrome would refuse the close on it too, leaving the tab open
-        // and this target stuck Closing (codex).
-        Some(TargetEvent::Request(Request {
+        Request {
             method: close_target.identifier(),
             session_id: None,
             params: serde_json::to_value(close_target).unwrap(),
-        }))
+        }
     }
 
     /// Hand the network manager's events on: its commands are queued for the

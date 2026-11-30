@@ -166,6 +166,9 @@ pub struct Handler {
     /// The pipe connection ended and every waiter was settled: `None` from now on.
     #[cfg(feature = "pipe-transport")]
     ended: bool,
+    /// Pages whose `Target.closeTarget` the pipe refused at admission (its queue was full): sent
+    /// again once there is room, so the tab a caller gave up on is not left open (spr#2024 F13).
+    refused_closes: Vec<TargetId>,
 }
 
 impl Handler {
@@ -229,6 +232,7 @@ impl Handler {
             sessions: Default::default(),
             conn,
             evict_command_timeout: PeriodicJob::new(config.request_timeout),
+            refused_closes: Vec::new(),
             next_navigation_id: 0,
             config,
             event_listeners: Default::default(),
@@ -582,6 +586,37 @@ impl Handler {
             ),
         );
         Ok(())
+    }
+
+    /// Send again each failed page's close the pipe refused at admission (spr#2024 F13), once per
+    /// pass and under the setup budget, as its first attempt had. One still refused waits for the
+    /// next pass; one whose target is gone (destroyed) or no longer closing is dropped. Whether any
+    /// was sent.
+    fn retry_refused_closes(&mut self, now: Instant) -> bool {
+        if self.refused_closes.is_empty() {
+            return false;
+        }
+        let mut sent = false;
+        for target_id in std::mem::take(&mut self.refused_closes) {
+            let Some(req) = self
+                .targets
+                .get(&target_id)
+                .filter(|t| t.is_closing_page())
+                .map(|t| t.close_request())
+            else {
+                continue;
+            };
+            let ctx = self.setup_ctx();
+            if self
+                .submit_internal_command(target_id.clone(), req, None, now, ctx)
+                .is_ok()
+            {
+                sent = true;
+            } else {
+                self.refused_closes.push(target_id);
+            }
+        }
+        sent
     }
 
     fn submit_fetch_targets(
@@ -1450,9 +1485,14 @@ impl Stream for Handler {
                                 ) {
                                     // Refused before any byte was written: the target's
                                     // initialization fails now instead of waiting for an answer
-                                    // that cannot come.
+                                    // that cannot come. A failed page's close is kept and sent
+                                    // again once there is room (spr#2024 F13).
                                     if pin.is_pipe() {
-                                        target.on_internal_refused(&method, &err);
+                                        if target.is_closing_page() {
+                                            pin.refused_closes.push(target.target_id().clone());
+                                        } else {
+                                            target.on_internal_refused(&method, &err);
+                                        }
                                     }
                                 }
                             }
@@ -1514,6 +1554,9 @@ impl Stream for Handler {
             }
 
             let mut done = true;
+            if pin.retry_refused_closes(now) {
+                done = false;
+            }
             // On a pipe, how many messages this pass may still read before yielding, so a flood
             // of events cannot keep the task from its sweeps (and other tasks) forever.
             let mut read_budget = PIPE_READ_BUDGET;
