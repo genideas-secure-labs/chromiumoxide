@@ -161,7 +161,11 @@ mod stage_two_tests_1914 {
                 fut.as_mut().poll(&mut cx).is_pending(),
                 "settled before stage 2"
             );
-            match rx.try_next() {
+            // `try_next`, not `try_recv`, for the reason at `Handler`'s drain (handler/mod.rs):
+            // `try_recv` only exists from futures-channel 0.3.32 on.
+            #[allow(deprecated)]
+            let next = rx.try_next();
+            match next {
                 Ok(Some(TargetMessage::Command(msg))) => {
                     let _ = msg.sender.send(Ok(Response {
                         id: CallId::new(1),

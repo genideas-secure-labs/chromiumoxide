@@ -1064,7 +1064,8 @@ impl Target {
         }
         // A navigation waiter whose caller went away (its future was dropped, e.g. at its
         // deadline) leaves no state behind (#1914 gap 2). Sending to it would be a no-op anyway.
-        self.wait_for_frame_navigation.retain(|tx| !tx.is_canceled());
+        self.wait_for_frame_navigation
+            .retain(|tx| !tx.is_canceled());
         if self.init_state.commands_mut().is_some() {
             if self.initiator_gone(now) {
                 // The caller this initialization runs for stopped waiting: nothing more of it is
