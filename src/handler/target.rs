@@ -1368,6 +1368,11 @@ impl Target {
         }
     }
 
+    /// Running its initialization chain: a request it yields now is a setup step (#1914 gap 4).
+    pub(crate) fn is_initializing(&self) -> bool {
+        self.init_state.is_initializing()
+    }
+
     /// Set the sender half of the channel who requested the creation of this
     /// target
     pub fn set_initiator(&mut self, tx: Sender<Result<Page>>) {
@@ -1436,7 +1441,8 @@ impl Target {
 #[derive(Debug, Clone)]
 pub struct TargetConfig {
     pub ignore_https_errors: bool,
-    ///  Request timeout to use
+    ///  Request timeout to use: the window of one step of the initialization chain. On a pipe
+    ///  connection the handler sets it to its `setup_timeout` (#1914 gap 4).
     pub request_timeout: Duration,
     pub viewport: Option<Viewport>,
     pub request_intercept: bool,

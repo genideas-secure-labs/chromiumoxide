@@ -262,14 +262,43 @@ impl Handler {
         Instant::now()
     }
 
-    /// A lifecycle for a command the handler issues on its own (target initialization,
-    /// discovery, a refused session's detach): bounded by the configured budget, stamped now.
+    /// A lifecycle for a command the handler issues on its own outside a target's setup
+    /// (discovery, a refused session's detach, a failed page's close): bounded by the configured
+    /// budget, stamped now.
     fn internal_ctx(&self) -> CallContext {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
             return CallContext::of(pipe.start(None));
         }
         CallContext::default()
+    }
+
+    /// A lifecycle for one step of a target's setup (its attach, a step of its initialization
+    /// chain), stamped now: bounded by the setup budget, not the per-command one (#1914 gap 4). On
+    /// a pipe, a step still on the wire when its lifecycle ends ends the connection
+    /// (`ActiveExpired`), so the per-command budget a caller chose for its own commands would let
+    /// a slow cold start end the connection during page setup. A caller waiting on that setup
+    /// bounds it by gating the next step (`Target::set_initiator_with`), not through this.
+    fn setup_ctx(&self) -> CallContext {
+        #[cfg(feature = "pipe-transport")]
+        if let Some(pipe) = &self.pipe {
+            return CallContext::of(crate::cmd::lifecycle::CommandLifecycle::new(
+                pipe.clock.now() + self.config.setup_timeout,
+                pipe.driver.clone(),
+            ));
+        }
+        CallContext::default()
+    }
+
+    /// The window of one step of a target's initialization chain: on a pipe the setup budget,
+    /// the same one its wire lifecycle gets ([`Handler::setup_ctx`]); on a WebSocket the
+    /// configured `request_timeout`, as before (#1914 gap 4).
+    fn init_step_timeout(&self) -> Duration {
+        if self.is_pipe() {
+            self.config.setup_timeout
+        } else {
+            self.config.request_timeout
+        }
     }
 
     /// `ctx` if it carries a lifecycle, otherwise a handler-owned one.
@@ -803,7 +832,7 @@ impl Handler {
             event.target_info,
             TargetConfig {
                 ignore_https_errors: self.config.ignore_https_errors,
-                request_timeout: self.config.request_timeout,
+                request_timeout: self.init_step_timeout(),
                 viewport: self.config.viewport.clone(),
                 request_intercept: self.config.request_intercept,
                 cache_enabled: self.config.cache_enabled,
@@ -943,7 +972,7 @@ impl Handler {
             event.target_info,
             TargetConfig {
                 ignore_https_errors: self.config.ignore_https_errors,
-                request_timeout: self.config.request_timeout,
+                request_timeout: self.init_step_timeout(),
                 // The viewport is the page's.
                 viewport: None,
                 // A request paused on the child's session would reach no listener of the page's.
@@ -1395,7 +1424,13 @@ impl Stream for Handler {
                         match event {
                             TargetEvent::Request(req) => {
                                 let method = req.method.clone();
-                                let ctx = pin.internal_ctx();
+                                // A step of the target's initialization chain is setup; anything
+                                // else it asks for (a failed page's close, a detach) is not.
+                                let ctx = if target.is_initializing() {
+                                    pin.setup_ctx()
+                                } else {
+                                    pin.internal_ctx()
+                                };
                                 if let Err(err) = pin.submit_internal_command(
                                     target.target_id().clone(),
                                     req,
@@ -1412,8 +1447,16 @@ impl Stream for Handler {
                                 }
                             }
                             TargetEvent::Attach(req, attempt) => {
-                                // A re-attaching caller's lifecycle bounds its attach.
+                                // A re-attaching caller's lifecycle bounds its attach; an attach
+                                // nobody waits on is setup.
                                 let ctx = target.take_attach_context();
+                                #[cfg(feature = "pipe-transport")]
+                                let ctx = if ctx.lifecycle.is_some() {
+                                    ctx
+                                } else {
+                                    pin.setup_ctx()
+                                };
+                                #[cfg(not(feature = "pipe-transport"))]
                                 let ctx = pin.ctx_or_internal(ctx);
                                 if pin
                                     .submit_internal_command(
@@ -1610,6 +1653,20 @@ pub struct HandlerConfig {
     pub context_ids: Vec<BrowserContextId>,
     /// default request timeout to use
     pub request_timeout: Duration,
+    /// On a pipe connection, the budget of each step of a target's setup that no caller bounds:
+    /// its `Target.attachToTarget` and each command of its initialization chain, counted from
+    /// when that step is issued (screen-play-rs#1914 gap 4). Not read on a WebSocket connection,
+    /// whose setup steps keep `request_timeout`.
+    ///
+    /// Why it is not `request_timeout`: on a pipe, a command still on the wire when its budget
+    /// ends ends the connection (`PipeClosed::ActiveExpired`), because its effect is unknown. A
+    /// caller sizes `request_timeout` for its own commands; a cold start of a large profile, or a
+    /// slow first navigation, can answer a setup step later than that, and would take the whole
+    /// connection down during page setup. The default is [`REQUEST_TIMEOUT`], the window every
+    /// setup step has always had on a WebSocket, and it does not follow a shorter
+    /// `request_timeout`. A `new_page` caller still gets its own budget: once it stops waiting,
+    /// no further step of that page's setup is issued.
+    pub setup_timeout: Duration,
     /// Whether to enable request interception
     pub request_intercept: bool,
     /// Whether to enable cache
@@ -1634,6 +1691,7 @@ impl Default for HandlerConfig {
             viewport: Default::default(),
             context_ids: Vec::new(),
             request_timeout: Duration::from_millis(REQUEST_TIMEOUT),
+            setup_timeout: Duration::from_millis(REQUEST_TIMEOUT),
             request_intercept: false,
             cache_enabled: true,
             stealth_mode: false,
