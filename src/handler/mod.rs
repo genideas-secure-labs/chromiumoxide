@@ -596,18 +596,28 @@ impl Handler {
     /// before callers' messages are drained, so the oldest refused teardown gets the slot an answer
     /// freed. One still refused waits for the next pass. One whose target is gone is dropped (its
     /// sessions went with it), and so is a close whose target is no longer closing (an explicit
-    /// re-attach took it over). Whether any was sent.
+    /// re-attach took it over), and a detach whose session has already ended: Chrome would answer
+    /// it with an error, and on a pipe an error answer ends the connection for every caller
+    /// (review R2 F4). Whether any was sent.
     fn retry_refused_teardowns(&mut self, now: Instant) -> bool {
         if self.refused_teardowns.is_empty() {
             return false;
         }
         let close = CloseTargetParams::IDENTIFIER;
+        let detach = crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER;
         let mut sent = false;
         for (target_id, req) in std::mem::take(&mut self.refused_teardowns) {
+            let live_session = || {
+                req.params
+                    .get("sessionId")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| self.sessions.contains_key(&SessionId::from(id.to_string())))
+            };
             let wanted = self
                 .targets
                 .get(&target_id)
-                .is_some_and(|t| req.method != close || t.is_closing_page());
+                .is_some_and(|t| req.method != close || t.is_closing_page())
+                && (req.method != detach || live_session());
             if !wanted {
                 continue;
             }
@@ -953,20 +963,21 @@ impl Handler {
                 .build();
             let target_id = session.target_id().clone();
             let now = self.clock_now();
-            let ctx = self.internal_ctx();
-            if let Err(err) = self.submit_internal_command(
-                target_id,
-                CdpRequest {
-                    method: params.identifier(),
-                    session_id: None,
-                    params: serde_json::to_value(params).unwrap(),
-                },
-                None,
-                now,
-                ctx,
-            ) {
-                // Nothing waits on this cleanup; the stray session stays until the peer ends it.
-                tracing::debug!(%err, "detach of a refused session was not sent");
+            // A teardown, like a failed re-attach's detach: under the setup budget, so it is not
+            // retired unsent behind a setup step, and kept when the pipe refuses it at admission,
+            // so the stray session is not left alive in Chrome (spr#2024 F13, review R2 F5).
+            let ctx = self.setup_ctx();
+            let req = CdpRequest {
+                method: params.identifier(),
+                session_id: None,
+                params: serde_json::to_value(params).unwrap(),
+            };
+            let kept = req.clone();
+            if let Err(err) = self.submit_internal_command(target_id.clone(), req, None, now, ctx) {
+                tracing::debug!(%err, "detach of a refused session was not sent yet");
+                if self.is_pipe() {
+                    self.refused_teardowns.push((target_id, kept));
+                }
             }
         }
         self.sessions.insert(event.session_id, session);
