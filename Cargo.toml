@@ -70,6 +70,10 @@ zip0 = ["chromiumoxide_fetcher/zip0"]
 zip8 = ["chromiumoxide_fetcher/zip8"]
 
 [[example]]
+name = "pipe-launch-g0"
+required-features = ["pipe-transport"]
+
+[[example]]
 name = "fetcher"
 required-features = ["fetcher", "zip8", "rustls"]
 
