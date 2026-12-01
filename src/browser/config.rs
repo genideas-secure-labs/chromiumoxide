@@ -368,6 +368,34 @@ impl BrowserConfigBuilder {
 
 impl BrowserConfig {
     pub fn launch(&self) -> io::Result<Child> {
+        let mut builder = self.final_args();
+        if !builder.has("remote-debugging-port") {
+            builder.arg(Arg::value("remote-debugging-port", self.port));
+        }
+
+        let mut cmd = async_process::Command::new(&self.executable);
+
+        let args = builder.into_iter().collect::<Vec<String>>();
+        cmd.args(args);
+
+        if let Some(ref envs) = self.process_envs {
+            cmd.envs(envs);
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+    }
+
+    /// The final argv of an owned pipe launch: every argument [`BrowserConfig::launch`] passes
+    /// except its `remote-debugging-port` default, and without a transport flag, which the
+    /// platform's spawn adds (screen-play-rs#1735, ledger 8258). The caller has already refused
+    /// any `remote-debugging-*` flag in `args`.
+    #[cfg(feature = "pipe-transport")]
+    pub(crate) fn pipe_argv(&self) -> Vec<String> {
+        self.final_args().into_iter().collect()
+    }
+
+    /// Every argument both launches share: the caller's, the defaults it did not override, and
+    /// the ones this config's fields imply. Neither a DevTools port nor a pipe flag.
+    fn final_args(&self) -> ArgsBuilder {
         let mut builder = ArgsBuilder::new();
 
         if self.disable_default_args {
@@ -377,14 +405,10 @@ impl BrowserConfig {
             // the user did NOT set. This makes an explicit arg (e.g.
             // `lang=ko-KR`) REPLACE the matching default (`lang=en_US`) instead
             // of merging into `--lang=en_US,ko-KR`. Mirrors the `has()`-gated
-            // `remote-debugging-port` default below.
+            // `remote-debugging-port` default in `launch`.
             builder
                 .args(self.args.clone())
                 .arg_defaults(DEFAULT_ARGS.clone());
-        }
-
-        if !builder.has("remote-debugging-port") {
-            builder.arg(Arg::value("remote-debugging-port", self.port));
         }
 
         if self.extensions.is_empty() {
@@ -450,15 +474,7 @@ impl BrowserConfig {
             ));
         }
 
-        let mut cmd = async_process::Command::new(&self.executable);
-
-        let args = builder.into_iter().collect::<Vec<String>>();
-        cmd.args(args);
-
-        if let Some(ref envs) = self.process_envs {
-            cmd.envs(envs);
-        }
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()
+        builder
     }
 }
 

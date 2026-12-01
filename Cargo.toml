@@ -41,6 +41,10 @@ dunce = "1"
 bytes = { version = "1", features = ["serde"], optional = true }
 reqwest = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# The unix pipe launch places its two pipe ends on fds 3 and 4 in the child (screen-play-rs#1735 C5).
+libc = { version = "0.2", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
 
@@ -57,7 +61,7 @@ fetcher = ["chromiumoxide_fetcher"]
 bytes = ["dep:bytes"]
 # A CDP connection over an owned byte pipe instead of a WebSocket (screen-play-rs#1735, B1).
 # Default off: it adds `Browser::connect_pipe` and nothing selects it.
-pipe-transport = []
+pipe-transport = ["tokio/net", "dep:libc"]
 
 rustls = ["chromiumoxide_fetcher/rustls"]
 native-tls = ["chromiumoxide_fetcher/native-tls"]

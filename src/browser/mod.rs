@@ -208,18 +208,25 @@ impl Browser {
     /// `remote-debugging-address`, `remote-debugging-pipe` or `remote-debugging-io-pipes` in
     /// `config`'s arguments. The transport flag is the launcher's alone.
     ///
-    /// **Not yet usable:** the spawn returns `Unsupported` on every platform until C5 (unix)
-    /// and C3 (windows) land; the refusal check and the connect-and-clean-up path are final.
+    /// On unix Chrome gets `--remote-debugging-pipe` and fds 3 and 4. **Windows is not yet
+    /// usable:** its spawn returns `Unsupported` until C3 lands.
     #[cfg(feature = "pipe-transport")]
-    pub async fn launch_pipe(config: BrowserConfig, pipe: PipeConfig) -> Result<(Self, Handler)> {
+    pub async fn launch_pipe(
+        mut config: BrowserConfig,
+        pipe: PipeConfig,
+    ) -> Result<(Self, Handler)> {
         if let Some(flag) = pipe_launch::refused_flag(&config.args) {
             return Err(CdpError::ChromeMessage(format!(
                 "an owned pipe launch refuses `--{flag}`: the launcher adds its own transport and never opens a DevTools port"
             )));
         }
-        // C5 replaces `Vec::new()` with the shared final argv (`pipe_argv`, ledger 8258).
-        let mut piped =
-            pipe_launch::spawn_piped(&config.executable, Vec::new(), config.process_envs.as_ref())?;
+        // Canonicalize as `launch` does, to reduce issues with sandboxing.
+        config.executable = utils::canonicalize_except_snap(config.executable).await?;
+        let mut piped = pipe_launch::spawn_piped(
+            &config.executable,
+            config.pipe_argv(),
+            config.process_envs.as_ref(),
+        )?;
         match Self::connect_pipe(piped.reader, piped.writer, pipe) {
             Ok((mut browser, handler)) => {
                 browser.child = Some(piped.child);
