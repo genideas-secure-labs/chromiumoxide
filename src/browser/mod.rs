@@ -215,11 +215,9 @@ impl Browser {
         mut config: BrowserConfig,
         pipe: PipeConfig,
     ) -> Result<(Self, Handler)> {
-        if let Some(flag) = pipe_launch::refused_flag(&config.args) {
-            return Err(CdpError::ChromeMessage(format!(
-                "an owned pipe launch refuses `--{flag}`: the launcher adds its own transport and never opens a DevTools port"
-            )));
-        }
+        // The refused-switch check runs inside `spawn_piped`, on the final rendered argv: a
+        // switch reaches Chrome however it was given (`Arg::key`, `Arg::value`, or one string
+        // `"remote-debugging-port=9222"`), so the check reads what Chrome reads (R1 F1).
         // Canonicalize as `launch` does, to reduce issues with sandboxing.
         config.executable = utils::canonicalize_except_snap(config.executable).await?;
         let mut piped = pipe_launch::spawn_piped(

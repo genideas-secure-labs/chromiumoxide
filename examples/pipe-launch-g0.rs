@@ -31,17 +31,41 @@ fn pids_of(marker: &str) -> Vec<u32> {
     out
 }
 
-/// `ss -ltnpH` lines owned by any of `pids`.
-fn listening(pids: &[u32]) -> Vec<String> {
+/// `ss -ltnpH` lines owned by any of `pids`. Fails, rather than reporting "nothing listens",
+/// when `ss` cannot be run or exits non-zero (fork PR #12 R1 F5).
+fn listening(pids: &[u32]) -> Result<Vec<String>, String> {
     let out = std::process::Command::new("ss")
         .args(["-ltnpH"])
         .output()
-        .expect("ss");
-    String::from_utf8_lossy(&out.stdout)
+        .map_err(|e| format!("ORACLE_SS_DID_NOT_RUN: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ORACLE_SS_FAILED: {:?}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter(|l| pids.iter().any(|p| l.contains(&format!("pid={p},"))))
         .map(str::to_string)
-        .collect()
+        .collect())
+}
+
+/// The oracle's positive control: this process listens on a loopback port and `ss` must name
+/// this pid on it. Without it, an `ss` that cannot show owners (no `-p` rights) would report
+/// every Chrome as "not listening" (fork PR #12 R1 F5).
+fn oracle_sees_owners() -> Result<(), String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let me = std::process::id();
+    let seen = listening(&[me])?;
+    drop(listener);
+    if seen.is_empty() {
+        return Err(format!(
+            "ORACLE_BLIND: ss does not show pid {me} on its own listener"
+        ));
+    }
+    Ok(())
 }
 
 /// Gone, or a zombie nobody has reaped yet.
@@ -110,7 +134,12 @@ async fn one_run(i: usize, chrome: &Path, root: &Path) -> Result<String, String>
     }
 
     let pids = pids_of(&marker);
-    let tcp = listening(&pids);
+    if !pids.contains(&pid) {
+        return Err(format!(
+            "ORACLE_PID_SCAN_MISSED: launched pid {pid} not among {pids:?} for {marker}"
+        ));
+    }
+    let tcp = listening(&pids)?;
     if !tcp.is_empty() {
         return Err(format!(
             "{} chrome processes, listening: {tcp:?}",
@@ -159,6 +188,10 @@ async fn main() {
     let chrome = PathBuf::from(a.next().unwrap_or_else(|| "/usr/bin/google-chrome".into()));
     let root = std::env::temp_dir().join(format!("cdpo-g0-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    if let Err(e) = oracle_sees_owners() {
+        println!("G0 linux pipe launch: oracle unusable: {e}");
+        std::process::exit(2);
+    }
     let mut ok = 0;
     for i in 1..=runs {
         match tokio::time::timeout(Duration::from_secs(120), one_run(i, &chrome, &root)).await {

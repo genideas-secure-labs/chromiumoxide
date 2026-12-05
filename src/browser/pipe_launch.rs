@@ -1,22 +1,29 @@
 //! Launching Chrome over an owned pipe instead of a DevTools port (screen-play-rs#1735, C5/C3).
 //!
-//! The unix half (fds 3/4, `--remote-debugging-pipe`) is C5's and is implemented here. The
-//! windows half (`--remote-debugging-io-pipes` with an explicit inherited-handle list) is C3's
-//! and still returns `ErrorKind::Unsupported`. The contract both halves fill is the spr plan's
-//! (#1999) and ledger 8258.
+//! The Linux half (fds 3/4, `--remote-debugging-pipe`) is C5's and is implemented here. Other
+//! unix targets (macOS) return `ErrorKind::Unsupported` in this revision: their `pipe` is not
+//! atomically close-on-exec and they have no `close_range`, so the isolation below cannot be
+//! promised there yet (fork PR #12 review R1 F3/F4; ISSUE_MACOS). The windows half
+//! (`--remote-debugging-io-pipes` with an explicit inherited-handle list) is C3's, a second fork
+//! revision (decision B), and also returns `Unsupported` until then.
 //!
-//! What the finished launcher guarantees, per platform: no `--remote-debugging-port` or
-//! `--remote-debugging-address` is ever on the final argv, nothing listens on a network
-//! endpoint, and dropping [`PipedChild`]'s two ends closes the pipe.
+//! What the Linux launcher guarantees:
+//! - no switch named `remote-debugging-port`, `remote-debugging-address`, `remote-debugging-pipe`
+//!   or `remote-debugging-io-pipes` is in the caller's argv, however it is spelled (R1 F1): the
+//!   launcher adds exactly one `--remote-debugging-pipe` itself, and nothing listens on a network
+//!   endpoint;
+//! - Chrome inherits fds 0-2 (`/dev/null`), 3 and 4 (the pipe) and nothing else: every other fd
+//!   is close-on-exec by the time `exec` runs (R1 F4), and the pipe's ends never sit on 0-2 where
+//!   the stdio set-up would overwrite them (R1 F2);
+//! - dropping [`PipedChild`]'s two ends closes the pipe.
 
 use std::io;
 use std::path::Path;
 
-use super::argument::{Arg, ArgsBuilder};
 use crate::async_process::Child;
 
-/// The flags an owned pipe launch refuses in the caller's arguments. The first two would open
-/// a network endpoint; the last two are the transport flag, which only the launcher adds.
+/// The switches an owned pipe launch refuses in the caller's argv. The first two would open a
+/// network endpoint; the last two are the transport flag, which only the launcher adds.
 pub(crate) const REFUSED_FLAGS: [&str; 4] = [
     "remote-debugging-port",
     "remote-debugging-address",
@@ -24,11 +31,21 @@ pub(crate) const REFUSED_FLAGS: [&str; 4] = [
     "remote-debugging-io-pipes",
 ];
 
-/// The first refused flag the caller's arguments carry, if any.
-pub(crate) fn refused_flag(args: &[Arg]) -> Option<&'static str> {
-    let mut builder = ArgsBuilder::new();
-    builder.args(args.iter().cloned());
-    REFUSED_FLAGS.into_iter().find(|flag| builder.has(flag))
+/// The switch name Chrome reads from one argv element, or `None` when the element is not a
+/// switch (no leading `-`: Chrome takes it as a URL). Leading dashes are stripped and the name
+/// ends at the first `=`, so `--x=1`, `-x=1`, `--x` and `----x` all name `x`. Compared
+/// case-sensitively: Chrome's switch names are case-sensitive on POSIX.
+pub(crate) fn switch_name(arg: &str) -> Option<&str> {
+    let bare = arg.strip_prefix('-')?.trim_start_matches('-');
+    Some(bare.split_once('=').map_or(bare, |(name, _)| name))
+}
+
+/// The first refused switch in `argv` (the final argv, as it will be exec'd), if any.
+pub(crate) fn refused_flag(argv: &[String]) -> Option<&'static str> {
+    argv.iter().find_map(|arg| {
+        let name = switch_name(arg)?;
+        REFUSED_FLAGS.into_iter().find(|flag| *flag == name)
+    })
 }
 
 /// A Chrome started over a pipe: the process, its output and its input.
@@ -38,7 +55,7 @@ pub(crate) fn refused_flag(args: &[Arg]) -> Option<&'static str> {
 /// kill, wait and report the id on both platforms (ledger 8258, point 2).
 #[allow(
     dead_code,
-    reason = "screen-play-rs#1735: signatures-only stub; filled by C5 (unix) and C3 (windows)"
+    reason = "screen-play-rs#1735: read by Browser::launch_pipe on Linux only; C3 fills windows"
 )]
 pub(crate) struct PipedChild {
     pub child: Child,
@@ -48,18 +65,28 @@ pub(crate) struct PipedChild {
     pub writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
 }
 
+fn refuse(argv: &[String]) -> io::Result<()> {
+    match refused_flag(argv) {
+        Some(flag) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "an owned pipe launch refuses `--{flag}`: the launcher adds its own transport and never opens a DevTools port"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Spawn `program` with `args` (the final argv, without the transport flag) over a pipe.
-/// The transport flag, `--remote-debugging-pipe`, is added here.
+/// The transport flag, `--remote-debugging-pipe`, is added here, and an argv that already
+/// carries a refused switch is refused before anything is created.
 ///
-/// Chrome reads commands on fd 3 and writes on fd 4. Both pipes are created close-on-exec,
-/// and only the child's two ends are placed on 3 and 4 (which `dup2` leaves inheritable), so
-/// the child holds no parent end: dropping [`PipedChild::writer`] is an end of input Chrome
-/// sees, and Chrome's exit is an end of input [`PipedChild::reader`] sees. stdout and stderr
-/// go to `/dev/null`: nobody reads them, and a full pipe would stall Chrome.
+/// Chrome reads commands on fd 3 and writes on fd 4. stdin, stdout and stderr are `/dev/null`:
+/// nobody reads them, and a full pipe would stall Chrome.
 ///
 /// Must be called within a tokio runtime with IO enabled (the parent ends are registered with
 /// it).
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub(crate) fn spawn_piped(
     program: &Path,
     args: Vec<String>,
@@ -70,10 +97,11 @@ pub(crate) fn spawn_piped(
 
     use tokio::net::unix::pipe;
 
+    refuse(&args)?;
     // Chrome's input: the child reads `child_in`, the parent writes `parent_out`.
-    let (child_in, parent_out) = unix::cloexec_pipe()?;
+    let (child_in, parent_out) = linux::cloexec_pipe()?;
     // Chrome's output: the child writes `child_out`, the parent reads `parent_in`.
-    let (parent_in, child_out) = unix::cloexec_pipe()?;
+    let (parent_in, child_out) = linux::cloexec_pipe()?;
     let (cin, cout) = (child_in.as_raw_fd(), child_out.as_raw_fd());
 
     let mut cmd = crate::async_process::Command::new(program);
@@ -81,12 +109,14 @@ pub(crate) fn spawn_piped(
     if let Some(envs) = envs {
         cmd.envs(envs);
     }
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    // SAFETY: `place_child_fds` calls only `fcntl` and `dup2`, which are async-signal-safe, and
-    // neither allocates nor locks. `cin` and `cout` stay open in the parent until `spawn`
-    // returns: `child_in` and `child_out` are dropped below.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `prepare_child` calls only `dup2`, `syscall(close_range)`, `getrlimit` and `fcntl`,
+    // which are async-signal-safe and neither allocate nor lock. `cin` and `cout` stay open in
+    // the parent until `spawn` returns: `child_in` and `child_out` are dropped below.
     unsafe {
-        cmd.pre_exec(move || unix::place_child_fds(cin, cout));
+        cmd.pre_exec(move || linux::prepare_child(cin, cout));
     }
     let child = cmd.spawn()?;
     // The child has its copies; the parent must not keep the child's ends, or neither side
@@ -103,65 +133,114 @@ pub(crate) fn spawn_piped(
     })
 }
 
-#[cfg(unix)]
-mod unix {
+#[cfg(target_os = "linux")]
+mod linux {
     use std::io;
     use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
     /// The fds Chrome's `--remote-debugging-pipe` reads and writes.
     pub(super) const CHROME_IN: RawFd = 3;
     pub(super) const CHROME_OUT: RawFd = 4;
+    /// The lowest fd number the pipe's ends may have in the parent, and the first fd the child
+    /// marks close-on-exec: everything below it is stdio or the pipe.
+    pub(super) const FIRST_FREE: RawFd = CHROME_OUT + 1;
+    /// How far the fallback walk goes when `close_range` is missing (kernels before 5.11) and the
+    /// fd limit is unbounded or larger. A first-principles bound is not available there; this one
+    /// covers every fd a default (1024) or raised (65536) soft limit can produce. Not reached on a
+    /// kernel with `close_range`.
+    const FALLBACK_FD_CEILING: libc::rlim_t = 1 << 20;
 
-    /// A pipe whose two ends are close-on-exec: `(read end, write end)`.
+    /// A pipe whose two ends are close-on-exec and numbered at least [`FIRST_FREE`]: `(read end,
+    /// write end)`. `pipe2(O_CLOEXEC)` is atomic, so no concurrent spawn on another thread can
+    /// inherit an end. The ends are then moved above 4 in the parent (R1 F2): when the caller has
+    /// closed stdin, stdout or stderr, `pipe2` hands those numbers out, and the child's stdio
+    /// set-up would overwrite them before `prepare_child` runs.
     pub(super) fn cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         let mut fds: [libc::c_int; 2] = [-1, -1];
-        // Atomic where the platform has `pipe2`, so no concurrent spawn on another thread can
-        // inherit an end between `pipe` and `fcntl`.
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         // SAFETY: `fds` is a valid two-element array.
-        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        // SAFETY: as above. Apple has no `pipe2`; the window before `FD_CLOEXEC` is the one std
-        // itself accepts there.
-        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
-        if rc != 0 {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: both fds were just returned by `pipe`/`pipe2` and are owned by nobody else.
+        // SAFETY: both fds were just returned by `pipe2` and are owned by nobody else.
         let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        for fd in [fds[0], fds[1]] {
-            // SAFETY: `fd` is open and owned above.
-            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok((r, w))
+        Ok((above_stdio(r)?, above_stdio(w)?))
     }
 
-    /// In the child, between `fork` and `exec`: put `child_in` on fd 3 and `child_out` on fd 4.
+    /// `fd`, renumbered to at least [`FIRST_FREE`] and close-on-exec; the low number is closed.
+    fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+        use std::os::fd::AsRawFd;
+        if fd.as_raw_fd() >= FIRST_FREE {
+            return Ok(fd);
+        }
+        // SAFETY: `fd` is open; F_DUPFD_CLOEXEC returns a new fd we own, or -1.
+        let raised = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, FIRST_FREE) };
+        if raised < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raised` is a new open fd owned by nobody else.
+        Ok(unsafe { OwnedFd::from_raw_fd(raised) })
+    }
+
+    /// In the child, between `fork` and `exec`: put `child_in` on fd 3 and `child_out` on fd 4,
+    /// then make every fd from 5 up close-on-exec (R1 F4), so Chrome inherits 0-4 only.
     ///
-    /// Both are first copied to fds of at least 5, so neither `dup2` can overwrite the other's
-    /// source when the parent's numbering happens to use 3 or 4. `dup2` clears close-on-exec on
-    /// its target, so exactly 3 and 4 survive `exec`; the copies and the originals do not.
-    /// Async-signal-safe: `fcntl` and `dup2` only, no allocation.
-    pub(super) fn place_child_fds(child_in: RawFd, child_out: RawFd) -> io::Result<()> {
+    /// Both sources are at least 5 ([`cloexec_pipe`]), so neither `dup2` overwrites the other's
+    /// source, and `dup2` clears close-on-exec on 3 and 4. Marking (not closing) the rest keeps
+    /// std's exec-error pipe working: it is close-on-exec already and must stay open until
+    /// `exec`. Async-signal-safe: `dup2`, `syscall`, `getrlimit` and `fcntl` only, no allocation.
+    pub(super) fn prepare_child(child_in: RawFd, child_out: RawFd) -> io::Result<()> {
         // SAFETY: plain fd syscalls on fds the parent kept open across `fork`.
         unsafe {
-            let a = libc::fcntl(child_in, libc::F_DUPFD_CLOEXEC, CHROME_OUT + 1);
-            if a < 0 {
+            if libc::dup2(child_in, CHROME_IN) < 0 || libc::dup2(child_out, CHROME_OUT) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let b = libc::fcntl(child_out, libc::F_DUPFD_CLOEXEC, CHROME_OUT + 1);
-            if b < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::dup2(a, CHROME_IN) < 0 || libc::dup2(b, CHROME_OUT) < 0 {
-                return Err(io::Error::last_os_error());
+            let rc = libc::syscall(
+                libc::SYS_close_range,
+                FIRST_FREE as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            if rc != 0 {
+                // No `close_range` (or no CLOEXEC flag for it): walk the fd table instead.
+                let mut limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let ceiling = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0
+                    && limit.rlim_cur != libc::RLIM_INFINITY
+                {
+                    limit.rlim_cur.min(FALLBACK_FD_CEILING)
+                } else {
+                    FALLBACK_FD_CEILING
+                };
+                let mut fd = FIRST_FREE as libc::rlim_t;
+                while fd < ceiling {
+                    // EBADF for a closed number is expected and ignored.
+                    libc::fcntl(fd as RawFd, libc::F_SETFD, libc::FD_CLOEXEC);
+                    fd += 1;
+                }
             }
         }
         Ok(())
     }
+}
+
+/// Unix targets other than Linux: not in this revision (fork PR #12 review R1 F3/F4, ISSUE_MACOS).
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(
+    dead_code,
+    reason = "screen-play-rs#1735: macOS pipe launch is ISSUE_MACOS (posix_spawn)"
+)]
+pub(crate) fn spawn_piped(
+    _program: &Path,
+    args: Vec<String>,
+    _envs: Option<&std::collections::HashMap<String, String>>,
+) -> io::Result<PipedChild> {
+    refuse(&args)?;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "pipe launch on this unix target is not implemented: its pipe is not atomically close-on-exec (ISSUE_MACOS)",
+    ))
 }
 
 /// Spawn `program` with `args` (the final argv, without the transport flag) over a pipe.
@@ -173,9 +252,10 @@ mod unix {
 )]
 pub(crate) fn spawn_piped(
     _program: &Path,
-    _args: Vec<String>,
+    args: Vec<String>,
     _envs: Option<&std::collections::HashMap<String, String>>,
 ) -> io::Result<PipedChild> {
+    refuse(&args)?;
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "pipe launch on windows is not implemented yet (screen-play-rs#1735 C3)",
@@ -186,19 +266,60 @@ pub(crate) fn spawn_piped(
 mod tests {
     use super::*;
 
+    fn argv(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
     #[test]
-    fn each_refused_flag_is_named_and_an_ordinary_flag_is_not() {
+    fn each_refused_flag_is_named_however_it_is_spelled_and_an_ordinary_flag_is_not() {
         for flag in REFUSED_FLAGS {
-            assert_eq!(refused_flag(&[Arg::value(flag, "x")]), Some(flag), "{flag}");
+            for spelled in [
+                format!("--{flag}"),
+                format!("--{flag}=9222"),
+                format!("-{flag}=9222"),
+                format!("----{flag}=x"),
+            ] {
+                assert_eq!(refused_flag(&[spelled.clone()]), Some(flag), "{spelled}");
+            }
         }
         assert_eq!(
-            refused_flag(&[Arg::key("headless"), Arg::value("lang", "ko-KR")]),
+            refused_flag(&argv(&[
+                "--headless",
+                "--lang=ko-KR",
+                // A value naming the switch is not the switch.
+                "--user-data-dir=/tmp/remote-debugging-port",
+                // Not a switch: Chrome reads it as a URL.
+                "remote-debugging-port=9222",
+                // A longer name that only starts with a refused one.
+                "--remote-debugging-portal=1",
+            ])),
             None
         );
     }
 
-    #[cfg(unix)]
-    mod unix_spawn {
+    /// The bypass R1 F1 found: a whole `key=value` string given as one `Arg` used to be stored as
+    /// the key `remote-debugging-port=9222`, which the old key lookup never matched. The check now
+    /// reads the argv Chrome gets.
+    #[test]
+    fn a_refused_flag_given_as_one_string_arg_is_refused_in_the_rendered_argv() {
+        use crate::browser::argument::{Arg, ArgsBuilder};
+        for (given, flag) in [
+            (Arg::from("remote-debugging-port=9222"), "remote-debugging-port"),
+            (Arg::from("remote-debugging-address=0.0.0.0"), "remote-debugging-address"),
+            (Arg::from("remote-debugging-pipe"), "remote-debugging-pipe"),
+            (Arg::from("remote-debugging-io-pipes=3,4"), "remote-debugging-io-pipes"),
+            (Arg::value("remote-debugging-port", 9222), "remote-debugging-port"),
+            (Arg::key("remote-debugging-pipe"), "remote-debugging-pipe"),
+        ] {
+            let mut builder = ArgsBuilder::new();
+            builder.args([given.clone()]);
+            let rendered: Vec<String> = builder.into_iter().collect();
+            assert_eq!(refused_flag(&rendered), Some(flag), "{given:?} -> {rendered:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_spawn {
         use std::collections::HashMap;
         use std::path::PathBuf;
         use std::time::Duration;
@@ -282,6 +403,172 @@ mod tests {
                 ],
                 "the caller's argv, then exactly one transport flag"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// R1 F4: Chrome inherits fds 0-4 and nothing else. A sentinel fd the test opens without
+        /// close-on-exec (as a careless library elsewhere in the process could) must not reach
+        /// the child. The fake lists its own fds before it becomes `cat`.
+        #[tokio::test]
+        async fn an_inheritable_fd_of_the_parent_does_not_reach_chrome() {
+            const SENTINEL: libc::c_int = 777;
+            let dir = scratch("sentinel");
+            let fds_out = dir.join("fds");
+            let fake = dir.join("fake-chrome");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &fake,
+                    "#!/bin/sh\nls /proc/$$/fd > \"$FDS_OUT\"\nexec cat <&3 >&4\n",
+                )
+                .unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let null = std::fs::File::open("/dev/null").unwrap();
+            // F_DUPFD (not F_DUPFD_CLOEXEC): the new fd is inheritable.
+            // SAFETY: `null` is open; the returned fd is closed below.
+            let sentinel = unsafe {
+                libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&null), libc::F_DUPFD, SENTINEL)
+            };
+            assert_eq!(sentinel, SENTINEL, "SENTINEL_NOT_PLACED: got fd {sentinel}");
+            let envs = HashMap::from([("FDS_OUT".to_string(), fds_out.display().to_string())]);
+            let result = spawn_piped(&fake, Vec::new(), Some(&envs));
+            // SAFETY: closes only the fd this test made.
+            unsafe { libc::close(sentinel) };
+            let mut piped = result.expect("spawn");
+            drop(piped.writer);
+            let mut rest = Vec::new();
+            tokio::time::timeout(HANG_GUARD, piped.reader.read_to_end(&mut rest))
+                .await
+                .expect("the child's output never ended")
+                .unwrap();
+            let _ = piped.child.wait().await;
+
+            let listed = std::fs::read_to_string(&fds_out).unwrap();
+            let fds: Vec<&str> = listed.split_whitespace().collect();
+            for wanted in ["3", "4"] {
+                assert!(fds.contains(&wanted), "PIPE_FD_MISSING: {wanted} not in {fds:?}");
+            }
+            assert!(
+                !fds.contains(&SENTINEL.to_string().as_str()),
+                "SENTINEL_INHERITED: fd {SENTINEL} reached Chrome: {fds:?}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The environment variable that turns the next test into the child half of
+        /// [`the_pipe_survives_a_parent_with_stdin_stdout_and_stderr_closed`].
+        const CLOSED_STDIO_RESULT: &str = "CDPO_PIPE_CLOSED_STDIO_RESULT";
+
+        /// R1 F2, child half: run by the test below in a fresh copy of this test binary, never
+        /// on its own. With 0, 1 and 2 closed, `pipe2` hands those numbers out to the pipe, and
+        /// the child's stdio set-up would overwrite them unless the ends are moved above 4 first.
+        /// Writes `ok` or the failure to the file the parent named: stderr is closed here.
+        #[tokio::test]
+        #[ignore = "child half of the closed-stdio test; the parent runs it"]
+        async fn closed_stdio_child() {
+            let Ok(result_path) = std::env::var(CLOSED_STDIO_RESULT) else {
+                return;
+            };
+            let dir = scratch("closed-stdio");
+            let fake = fake_chrome(&dir);
+            let envs = HashMap::from([(
+                "ARGV_OUT".to_string(),
+                dir.join("argv").display().to_string(),
+            )]);
+            // SAFETY: this process is a dedicated child of the parent test; nothing else uses
+            // its stdio.
+            unsafe {
+                libc::close(0);
+                libc::close(1);
+                libc::close(2);
+            }
+            let outcome: Result<(), String> = async {
+                let mut piped = spawn_piped(&fake, Vec::new(), Some(&envs)).map_err(|e| format!("spawn: {e}"))?;
+                let frame = b"closed-stdio\0";
+                piped.writer.write_all(frame).await.map_err(|e| format!("write: {e}"))?;
+                piped.writer.flush().await.map_err(|e| format!("flush: {e}"))?;
+                let mut back = vec![0u8; frame.len()];
+                match tokio::time::timeout(HANG_GUARD, piped.reader.read_exact(&mut back)).await {
+                    Err(_) => return Err("ECHO_TIMEOUT".into()),
+                    Ok(Err(e)) => return Err(format!("ECHO_READ: {e}")),
+                    Ok(Ok(_)) => {}
+                }
+                if back != frame {
+                    return Err(format!("ECHO_MISMATCH: {back:?}"));
+                }
+                drop(piped.writer);
+                let _ = piped.child.wait().await;
+                Ok(())
+            }
+            .await;
+            let line = match outcome {
+                Ok(()) => "ok".to_string(),
+                Err(e) => e,
+            };
+            std::fs::write(&result_path, line).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// R1 F2: the pipe still carries frames when the parent's stdin, stdout and stderr are
+        /// all closed. Runs [`closed_stdio_child`] in a new copy of this test binary.
+        #[test]
+        fn the_pipe_survives_a_parent_with_stdin_stdout_and_stderr_closed() {
+            let dir = scratch("closed-stdio-parent");
+            let result = dir.join("result");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "browser::pipe_launch::tests::linux_spawn::closed_stdio_child",
+                    "--ignored",
+                    "--test-threads=1",
+                ])
+                .env(CLOSED_STDIO_RESULT, &result)
+                .status()
+                .unwrap();
+            let got = std::fs::read_to_string(&result).unwrap_or_else(|e| {
+                panic!("CHILD_HALF_DID_NOT_RUN: no result file ({e}); child exited {status:?}")
+            });
+            assert_eq!(got, "ok", "CLOSED_STDIO_PIPE_BROKEN");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// R1 F1 through the public door: `launch_pipe` with the switch as one string arg
+        /// returns an error naming it, and the program never runs.
+        #[tokio::test]
+        async fn launch_pipe_refuses_a_port_switch_given_as_one_string_and_runs_nothing() {
+            use crate::browser::{Browser, BrowserConfig, PipeConfig};
+            let dir = scratch("launch-refuse");
+            let ran = dir.join("ran");
+            let fake = dir.join("fake-chrome");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            for given in [
+                "remote-debugging-port=9222",
+                "remote-debugging-address=0.0.0.0",
+                "remote-debugging-pipe",
+                "remote-debugging-io-pipes=3,4",
+            ] {
+                let config = BrowserConfig::builder()
+                    .chrome_executable(&fake)
+                    .user_data_dir(dir.join("profile"))
+                    .arg(given)
+                    .build()
+                    .unwrap();
+                let err = Browser::launch_pipe(config, PipeConfig::default())
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("LAUNCH_NOT_REFUSED: {given}"));
+                let name = given.split('=').next().unwrap();
+                assert!(
+                    err.to_string().contains(&format!("--{name}")),
+                    "REFUSAL_DOES_NOT_NAME_THE_SWITCH: {given}: {err}"
+                );
+            }
+            assert!(!ran.exists(), "PROGRAM_RAN: a refused launch started the program");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
