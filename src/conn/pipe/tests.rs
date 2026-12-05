@@ -635,7 +635,9 @@ async fn a_flood_of_unreadable_events_yields_between_polls() {
     let (a_frame, _) = read_available(&mut w.to_peer);
     assert_eq!(a_frame.last(), Some(&0), "A written whole");
 
-    let flood = 3 * super::MAX_SKIPPED_PER_POLL;
+    // A fixed size, not one derived from the bound: the mutant that lifts the bound
+    // (`usize::MAX`) must reach poll_next and fail there, not overflow here (review R5 F1).
+    let flood = 192;
     let mut bytes = Vec::new();
     for _ in 0..flood {
         bytes.extend(frame(&drift_event_with(None)));
