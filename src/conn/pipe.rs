@@ -63,6 +63,11 @@ pub const MAX_ADMITTED: usize = 128;
 /// How much is read from the pipe at once.
 const READ_CHUNK: usize = 64 * 1024;
 
+/// The most unreadable events one poll skips before it yields (and wakes itself), so a reader
+/// that is always ready with them cannot keep the task from the handler's sweeps and every other
+/// task on its thread (review R4 F1). The same number as the handler's per-pass read budget.
+const MAX_SKIPPED_PER_POLL: usize = 64;
+
 /// What a pipe connection is built with.
 #[derive(Debug, Clone)]
 pub(crate) struct PipeSettings {
@@ -454,6 +459,7 @@ impl PipeIo {
             self.end(reason);
             return self.poll_next(cx);
         }
+        let mut skipped = 0;
         loop {
             if let Err(reason) = self.check_lifecycles() {
                 self.end(reason);
@@ -466,8 +472,16 @@ impl PipeIo {
             match self.poll_frame(cx) {
                 Poll::Ready(Ok(frame)) => match self.deliver::<T>(&frame) {
                     Ok(Some(msg)) => return Poll::Ready(Some(Ok(msg))),
-                    // An event these types cannot read was skipped (module docs); read on.
-                    Ok(None) => continue,
+                    // An event these types cannot read was skipped (module docs); read on, up to
+                    // a bound per poll.
+                    Ok(None) => {
+                        skipped += 1;
+                        if skipped >= MAX_SKIPPED_PER_POLL {
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending;
+                        }
+                        continue;
+                    }
                     Err(reason) => {
                         self.end(reason);
                         return self.poll_next(cx);

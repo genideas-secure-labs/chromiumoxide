@@ -614,6 +614,71 @@ async fn an_unreadable_event_does_not_extend_the_command_deadline() {
     );
 }
 
+/// Review R4 F1: a reader that is always ready with unreadable events cannot hold one poll. The
+/// poll yields (waking itself) after a bounded number of skips; the frames after them are still
+/// delivered in order on later polls, and the command on the wire keeps its deadline.
+#[tokio::test]
+async fn a_flood_of_unreadable_events_yields_between_polls() {
+    use futures::task::{ArcWake, waker};
+    struct Count(AtomicUsize);
+    impl ArcWake for Count {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    const BUDGET: Duration = Duration::from_millis(100);
+    let mut w = wire(1 << 20);
+    let lc = w.lifecycle(BUDGET.as_millis() as u64);
+    w.submit_with("Runtime.evaluate", json!({"expression": "A"}), lc)
+        .unwrap();
+    pump(&mut w.conn);
+    let (a_frame, _) = read_available(&mut w.to_peer);
+    assert_eq!(a_frame.last(), Some(&0), "A written whole");
+
+    let flood = 3 * super::MAX_SKIPPED_PER_POLL;
+    let mut bytes = Vec::new();
+    for _ in 0..flood {
+        bytes.extend(frame(&drift_event_with(None)));
+    }
+    bytes.extend(frame(&created_event("after-flood")));
+    w.peer_write(&bytes).await;
+
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let wk = waker(count.clone());
+    let mut cx = Context::from_waker(&wk);
+    match Pin::new(&mut w.conn).poll_next(&mut cx) {
+        Poll::Pending => {}
+        Poll::Ready(other) => panic!("one poll ran through the whole flood: {other:?}"),
+    }
+    assert!(
+        count.0.load(Ordering::SeqCst) >= 1,
+        "a poll that yields on its budget wakes itself"
+    );
+
+    // `pump` stops at the first Pending, and each budgeted yield is one: poll a few more times.
+    let mut p = Pumped::default();
+    for _ in 0..8 {
+        let more = pump(&mut w.conn);
+        p.msgs.extend(more.msgs);
+        p.errs.extend(more.errs);
+        p.ended |= more.ended;
+    }
+    assert!(p.errs.is_empty() && !p.ended, "the flood ended nothing");
+    assert_eq!(
+        p.msgs.iter().filter_map(created_title).collect::<Vec<_>>(),
+        vec!["after-flood".to_string()],
+        "the event after the flood is delivered"
+    );
+
+    w.clock.advance(BUDGET + Duration::from_millis(1));
+    let errs = pump_until_end(&mut w.conn);
+    assert_eq!(
+        errs.iter().map(closed).collect::<Vec<_>>(),
+        vec![Some(PipeClosed::ActiveExpired)],
+        "A still expires at its original deadline"
+    );
+}
+
 /// Whether the case ends by the peer closing its writer.
 fn bytes_close(want: PipeClosed, truncate: bool) -> bool {
     want == PipeClosed::Eof || truncate
