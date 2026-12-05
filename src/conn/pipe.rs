@@ -23,6 +23,18 @@
 //!   a read, write or flush error, an answer to no command, or a CDP error answer ends the
 //!   connection: both endpoints are dropped, nothing more is admitted or written, and the stream
 //!   yields that reason once and then `None` for ever. Nothing is retried or replayed.
+//! * **One exception: an event this crate's types cannot read** (screen-play-rs#1735 C2, coord
+//!   11580/11583). Chrome renames event fields between releases (Chrome 157 sends
+//!   `clientSecurityState.localNetworkAccessRequestPolicy` where the generated type requires
+//!   `privateNetworkRequestPolicy`, on an ordinary favicon fetch), so closing on such a frame
+//!   ended every owned session on ordinary pages. A frame that is a valid JSON object with a
+//!   string `method` and **no `id` key** but fails the typed parse is skipped and logged (method
+//!   name, size and parse position only), and reading goes on, as the WebSocket transport does.
+//!   Everything else that fails to parse still ends the connection: invalid JSON, a non-object, a
+//!   missing or non-string `method`, and any frame with an `id` key, `"id": null` included (it may
+//!   be the answer to the command on the wire, and dropping it would leave that command
+//!   unanswered). A skipped event never touches the command on the wire: it does not answer it,
+//!   clear it, or move its deadline.
 //!
 //! Diagnostics name methods, ids and sizes only, never payloads.
 
@@ -453,7 +465,9 @@ impl PipeIo {
             }
             match self.poll_frame(cx) {
                 Poll::Ready(Ok(frame)) => match self.deliver::<T>(&frame) {
-                    Ok(msg) => return Poll::Ready(Some(Ok(msg))),
+                    Ok(Some(msg)) => return Poll::Ready(Some(Ok(msg))),
+                    // An event these types cannot read was skipped (module docs); read on.
+                    Ok(None) => continue,
                     Err(reason) => {
                         self.end(reason);
                         return self.poll_next(cx);
@@ -472,21 +486,35 @@ impl PipeIo {
         }
     }
 
-    /// Parse a frame and account for an answer.
-    fn deliver<T: EventMessage>(&mut self, frame: &[u8]) -> Result<Message<T>, PipeClosed> {
+    /// Parse a frame and account for an answer. `Ok(None)`: an event these types cannot read,
+    /// skipped (module docs).
+    fn deliver<T: EventMessage>(&mut self, frame: &[u8]) -> Result<Option<Message<T>>, PipeClosed> {
         let msg = match serde_json::from_slice::<Message<T>>(frame) {
             Ok(msg) => msg,
             Err(err) => {
                 // Never the frame, and not serde's message either: it can quote what it rejected.
+                // The method name is a protocol identifier, never page content.
+                let Some(method) = unreadable_event_method(frame) else {
+                    tracing::debug!(
+                        target: "chromiumoxide::conn::pipe",
+                        category = ?err.classify(),
+                        line = err.line(),
+                        column = err.column(),
+                        len = frame.len(),
+                        "Failed to parse pipe frame"
+                    );
+                    return Err(PipeClosed::Malformed);
+                };
                 tracing::debug!(
                     target: "chromiumoxide::conn::pipe",
+                    method = %method,
                     category = ?err.classify(),
                     line = err.line(),
                     column = err.column(),
                     len = frame.len(),
-                    "Failed to parse pipe frame"
+                    "Skipped an event these protocol types cannot read"
                 );
-                return Err(PipeClosed::Malformed);
+                return Ok(None);
             }
         };
         match &msg {
@@ -511,7 +539,24 @@ impl PipeIo {
                 tracing::trace!(method = %event.identifier(), "Received event");
             }
         }
-        Ok(msg)
+        Ok(Some(msg))
+    }
+}
+
+/// The method of a frame that failed the typed parse, when that frame is an event candidate: a
+/// valid JSON object with a string `method` and no `id` key at all (`"id": null` counts as an id).
+/// `None` for anything else, which ends the connection.
+fn unreadable_event_method(frame: &[u8]) -> Option<String> {
+    let serde_json::Value::Object(obj) = serde_json::from_slice::<serde_json::Value>(frame).ok()?
+    else {
+        return None;
+    };
+    if obj.contains_key("id") {
+        return None;
+    }
+    match obj.get("method") {
+        Some(serde_json::Value::String(method)) => Some(method.clone()),
+        _ => None,
     }
 }
 

@@ -422,6 +422,40 @@ async fn eof_and_invalid_frame_settle_pending_once() {
             PipeClosed::Malformed,
         ),
         ("oversized", Some(big), PipeClosed::Oversized),
+        // #1735 C2 (coord 11583): only an id-less object with a string method is an event
+        // candidate; every other frame that fails the typed parse still ends the connection.
+        // A numeric id would read as a `Response` (it ignores unknown keys) and end the
+        // connection as an answer to no command; a non-numeric one fails both readings.
+        (
+            "unreadable frame with an id",
+            Some(frame(&drift_event_with(Some(json!("7"))))),
+            PipeClosed::Malformed,
+        ),
+        (
+            "unreadable frame with id null",
+            Some(frame(&drift_event_with(Some(Value::Null)))),
+            PipeClosed::Malformed,
+        ),
+        (
+            "malformed response (bad id type)",
+            Some(frame(&json!({"id": "x", "result": {}}))),
+            PipeClosed::Malformed,
+        ),
+        (
+            "non-string method",
+            Some(frame(&json!({"method": 5, "params": {}}))),
+            PipeClosed::Malformed,
+        ),
+        (
+            "no method, no id",
+            Some(frame(&json!({"params": {}}))),
+            PipeClosed::Malformed,
+        ),
+        (
+            "a JSON array",
+            Some(b"[1,2]\0".to_vec()),
+            PipeClosed::Malformed,
+        ),
     ];
     for (name, bytes, want) in cases {
         let mut w = wire(1 << 20);
@@ -476,6 +510,108 @@ async fn eof_and_invalid_frame_settle_pending_once() {
         }
         let _ = a;
     }
+}
+
+/// An event Chrome sends in a shape these types cannot read: `Target.targetCreated` whose
+/// `targetInfo` lacks its required fields (the shape of Chrome 157's renamed
+/// `clientSecurityState` field, on a type this test can name). `id`: `None` leaves the key out.
+fn drift_event_with(id: Option<Value>) -> Value {
+    let mut ev = json!({
+        "method": "Target.targetCreated",
+        "params": { "targetInfo": { "targetId": "T9", "renamedField": "x" } },
+    });
+    if let Some(id) = id {
+        ev["id"] = id;
+    }
+    ev
+}
+
+/// #1735 C2 (coord 11580/11583): an event these types cannot read, arriving between a command's
+/// write and its answer, is skipped. The pipe stays open, the next event is delivered, the
+/// answer still completes the command on the wire, and the queued command is written after it.
+#[tokio::test]
+async fn an_unreadable_event_between_write_and_answer_keeps_the_pipe() {
+    let mut w = wire(1 << 20);
+    let a = w
+        .submit("Runtime.evaluate", json!({"expression": "A"}))
+        .unwrap();
+    pump(&mut w.conn);
+    let (a_frame, _) = read_available(&mut w.to_peer);
+    assert!(
+        String::from_utf8_lossy(&a_frame).contains("\"A\""),
+        "A is on the wire"
+    );
+    let _b = w
+        .submit("Runtime.evaluate", json!({"expression": "QUEUED-B"}))
+        .unwrap();
+
+    w.peer_write(&frame(&drift_event_with(None))).await;
+    w.peer_write(&frame(&created_event("after-drift"))).await;
+    let p = pump(&mut w.conn);
+    assert!(
+        p.errs.is_empty() && !p.ended,
+        "the drift event ended nothing: {:?}",
+        p.errs
+    );
+    assert_eq!(
+        p.msgs.iter().filter_map(created_title).collect::<Vec<_>>(),
+        vec!["after-drift".to_string()],
+        "the unreadable event is skipped, the next one delivered"
+    );
+    assert!(
+        p.msgs.iter().all(|m| response_id(m).is_none()),
+        "the skipped event answered nothing"
+    );
+    let (early, _) = read_available(&mut w.to_peer);
+    assert!(
+        early.is_empty(),
+        "B waits for A's answer: the drift event did not clear A"
+    );
+
+    w.peer_write(&frame(&json!({"id": id_json(a), "result": {}})))
+        .await;
+    let p = pump(&mut w.conn);
+    assert!(p.errs.is_empty() && !p.ended);
+    assert_eq!(
+        p.msgs.iter().filter_map(response_id).collect::<Vec<_>>(),
+        vec![a],
+        "A's answer completes A"
+    );
+    let (b_frame, _) = read_available(&mut w.to_peer);
+    assert!(
+        String::from_utf8_lossy(&b_frame).contains("QUEUED-B"),
+        "B is written after A's answer"
+    );
+}
+
+/// #1735 C2 (coord 11583): a skipped event does not move the deadline of the command on the
+/// wire. A sent command whose budget passes after one ends the connection as it would without it.
+#[tokio::test]
+async fn an_unreadable_event_does_not_extend_the_command_deadline() {
+    const BUDGET: Duration = Duration::from_millis(100);
+    let mut w = wire(1 << 20);
+    let lc = w.lifecycle(BUDGET.as_millis() as u64);
+    w.submit_with("Runtime.evaluate", json!({"expression": "A"}), lc)
+        .unwrap();
+    pump(&mut w.conn);
+    let (a_frame, _) = read_available(&mut w.to_peer);
+    assert_eq!(a_frame.last(), Some(&0), "A written whole");
+
+    w.clock.advance(BUDGET / 2);
+    w.peer_write(&frame(&drift_event_with(None))).await;
+    let p = pump(&mut w.conn);
+    assert!(
+        p.errs.is_empty() && !p.ended,
+        "still open after the skipped event"
+    );
+
+    w.clock.advance(BUDGET / 2 + Duration::from_millis(1));
+    let errs = pump_until_end(&mut w.conn);
+    assert_eq!(
+        errs.iter().map(closed).collect::<Vec<_>>(),
+        vec![Some(PipeClosed::ActiveExpired)],
+        "A expires at its original deadline"
+    );
 }
 
 /// Whether the case ends by the peer closing its writer.
