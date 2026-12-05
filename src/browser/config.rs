@@ -388,9 +388,16 @@ impl BrowserConfig {
     /// except its `remote-debugging-port` default, and without a transport flag, which the
     /// platform's spawn adds (screen-play-rs#1735, ledger 8258). The caller has already refused
     /// any `remote-debugging-*` flag in `args`.
+    ///
+    /// **Sorted** (fork PR #12 R2 F2): the argument set is a `HashMap`, whose iteration order
+    /// differs between two renderings of the same config, so the rendering is put in one
+    /// deterministic order. That makes [`BrowserConfig::pipe_launch_argv`] and the spawn the same
+    /// vector by construction. Chrome reads switches by name, so their order carries nothing.
     #[cfg(feature = "pipe-transport")]
     pub(crate) fn pipe_argv(&self) -> Vec<String> {
-        self.final_args().into_iter().collect()
+        let mut argv: Vec<String> = self.final_args().into_iter().collect();
+        argv.sort();
+        argv
     }
 
     /// The argv [`crate::Browser::launch_pipe`] gives Chrome on Linux, transport flag included,

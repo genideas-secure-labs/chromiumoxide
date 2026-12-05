@@ -15,6 +15,9 @@
 //! - Chrome inherits fds 0-2 (`/dev/null`), 3 and 4 (the pipe) and nothing else: every other fd
 //!   is close-on-exec by the time `exec` runs (R1 F4), and the pipe's ends never sit on 0-2 where
 //!   the stdio set-up would overwrite them (R1 F2);
+//! - that isolation is `close_range(CLOSE_RANGE_CLOEXEC)`, Linux 5.11 or later. On an older
+//!   kernel, or where a filter denies the call, the launch is refused with a named error before
+//!   anything is created; there is no partial fallback (R2 F3);
 //! - dropping [`PipedChild`]'s two ends closes the pipe.
 
 use std::io;
@@ -109,6 +112,7 @@ pub(crate) fn spawn_piped(
     use tokio::net::unix::pipe;
 
     refuse(&args)?;
+    linux::can_isolate()?;
     // Chrome's input: the child reads `child_in`, the parent writes `parent_out`.
     let (child_in, parent_out) = linux::cloexec_pipe()?;
     // Chrome's output: the child writes `child_out`, the parent reads `parent_in`.
@@ -123,7 +127,7 @@ pub(crate) fn spawn_piped(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: `prepare_child` calls only `dup2`, `syscall(close_range)`, `getrlimit` and `fcntl`,
+    // SAFETY: `prepare_child` calls only `dup2` and `syscall(close_range)`,
     // which are async-signal-safe and neither allocate nor lock. `cin` and `cout` stay open in
     // the parent until `spawn` returns: `child_in` and `child_out` are dropped below.
     unsafe {
@@ -155,11 +159,6 @@ mod linux {
     /// The lowest fd number the pipe's ends may have in the parent, and the first fd the child
     /// marks close-on-exec: everything below it is stdio or the pipe.
     pub(super) const FIRST_FREE: RawFd = CHROME_OUT + 1;
-    /// How far the fallback walk goes when `close_range` is missing (kernels before 5.11) and the
-    /// fd limit is unbounded or larger. A first-principles bound is not available there; this one
-    /// covers every fd a default (1024) or raised (65536) soft limit can produce. Not reached on a
-    /// kernel with `close_range`.
-    const FALLBACK_FD_CEILING: libc::rlim_t = 1 << 20;
 
     /// A pipe whose two ends are close-on-exec and numbered at least [`FIRST_FREE`]: `(read end,
     /// write end)`. `pipe2(O_CLOEXEC)` is atomic, so no concurrent spawn on another thread can
@@ -192,13 +191,58 @@ mod linux {
         Ok(unsafe { OwnedFd::from_raw_fd(raised) })
     }
 
+    /// The error when this kernel cannot mark a range of fds close-on-exec. No fallback: a walk of
+    /// the fd table cannot be made complete (a descriptor above a lowered soft limit stays open,
+    /// fork PR #12 R2 F3), and a partial isolation would hand Chrome whatever it missed.
+    pub(super) fn cannot_isolate(cause: io::Error) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "cannot isolate descriptors on this kernel: close_range(CLOSE_RANGE_CLOEXEC) failed \
+                 ({cause}); Linux 5.11 or later is required for a pipe launch"
+            ),
+        )
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Test hook (R2 F3): make [`can_isolate`] report the kernel as unable, on this thread only.
+        pub(super) static FORCE_NO_CLOSE_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// In the parent, before anything is created: does `close_range(CLOSE_RANGE_CLOEXEC)` work here?
+    /// Probed on an empty range at the top of the fd space, so it changes nothing. Kernels before
+    /// 5.11 answer ENOSYS or EINVAL, and a seccomp filter that denies it answers with its errno.
+    pub(super) fn can_isolate() -> io::Result<()> {
+        #[cfg(test)]
+        if FORCE_NO_CLOSE_RANGE.with(std::cell::Cell::get) {
+            return Err(cannot_isolate(io::Error::from_raw_os_error(libc::ENOSYS)));
+        }
+        let top = libc::c_uint::MAX;
+        // SAFETY: close_range on [MAX-1, MAX], where no fd can be open; only the return is read.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                top - 1,
+                top,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc != 0 {
+            return Err(cannot_isolate(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
     /// In the child, between `fork` and `exec`: put `child_in` on fd 3 and `child_out` on fd 4,
     /// then make every fd from 5 up close-on-exec (R1 F4), so Chrome inherits 0-4 only.
     ///
     /// Both sources are at least 5 ([`cloexec_pipe`]), so neither `dup2` overwrites the other's
     /// source, and `dup2` clears close-on-exec on 3 and 4. Marking (not closing) the rest keeps
     /// std's exec-error pipe working: it is close-on-exec already and must stay open until
-    /// `exec`. Async-signal-safe: `dup2`, `syscall`, `getrlimit` and `fcntl` only, no allocation.
+    /// `exec`. If `close_range` fails here although [`can_isolate`] passed, the spawn fails (the
+    /// parent sees the errno) and Chrome never runs. Async-signal-safe: `dup2` and `syscall` only,
+    /// no allocation.
     pub(super) fn prepare_child(child_in: RawFd, child_out: RawFd) -> io::Result<()> {
         // SAFETY: plain fd syscalls on fds the parent kept open across `fork`.
         unsafe {
@@ -212,24 +256,7 @@ mod linux {
                 libc::CLOSE_RANGE_CLOEXEC,
             );
             if rc != 0 {
-                // No `close_range` (or no CLOEXEC flag for it): walk the fd table instead.
-                let mut limit = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                let ceiling = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0
-                    && limit.rlim_cur != libc::RLIM_INFINITY
-                {
-                    limit.rlim_cur.min(FALLBACK_FD_CEILING)
-                } else {
-                    FALLBACK_FD_CEILING
-                };
-                let mut fd = FIRST_FREE as libc::rlim_t;
-                while fd < ceiling {
-                    // EBADF for a closed number is expected and ignored.
-                    libc::fcntl(fd as RawFd, libc::F_SETFD, libc::FD_CLOEXEC);
-                    fd += 1;
-                }
+                return Err(io::Error::last_os_error());
             }
         }
         Ok(())
@@ -477,6 +504,38 @@ mod tests {
                 .pipe_launch_argv()
                 .expect_err("ACCESSOR_ACCEPTED_A_PORT");
             assert!(err.to_string().contains("remote-debugging-port"), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// R2 F3: where `close_range(CLOSE_RANGE_CLOEXEC)` does not work, the launch is refused
+        /// by name before anything is created, and the program never runs. Forced through the
+        /// thread-local test hook, since this box's kernel has the call.
+        #[tokio::test]
+        async fn a_kernel_without_close_range_cloexec_refuses_the_launch_and_runs_nothing() {
+            let dir = scratch("noclose");
+            let ran = dir.join("ran");
+            let exe = dir.join("would-run");
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&exe, "#!/bin/sh\n: > \"$RAN\"\n").unwrap();
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let envs = HashMap::from([("RAN".to_string(), ran.display().to_string())]);
+            super::super::linux::FORCE_NO_CLOSE_RANGE.with(|f| f.set(true));
+            let result = spawn_piped(&exe, vec!["--headless".into()], Some(&envs));
+            super::super::linux::FORCE_NO_CLOSE_RANGE.with(|f| f.set(false));
+            let err = match result {
+                Ok(_) => panic!("NO_CLOSE_RANGE_NOT_REFUSED"),
+                Err(e) => e,
+            };
+            assert!(
+                err.to_string().contains("cannot isolate descriptors"),
+                "NO_CLOSE_RANGE_ERROR_TEXT: {err}"
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!ran.exists(), "NO_CLOSE_RANGE_PROGRAM_RAN");
+            // The real probe passes on this box (a kernel >= 5.11), so the refusal above was the hook.
+            super::super::linux::can_isolate().expect("this box's kernel has close_range CLOEXEC");
             let _ = std::fs::remove_dir_all(&dir);
         }
 
