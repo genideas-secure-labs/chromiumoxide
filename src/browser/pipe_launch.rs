@@ -3,7 +3,7 @@
 //! The Linux half (fds 3/4, `--remote-debugging-pipe`) is C5's and is implemented here. Other
 //! unix targets (macOS) return `ErrorKind::Unsupported` in this revision: their `pipe` is not
 //! atomically close-on-exec and they have no `close_range`, so the isolation below cannot be
-//! promised there yet (fork PR #12 review R1 F3/F4; ISSUE_MACOS). The windows half
+//! promised there yet (fork PR #12 review R1 F3/F4; screen-play-rs#2067). The windows half
 //! (`--remote-debugging-io-pipes` with an explicit inherited-handle list) is C3's, a second fork
 //! revision (decision B), and also returns `Unsupported` until then.
 //!
@@ -225,11 +225,11 @@ mod linux {
     }
 }
 
-/// Unix targets other than Linux: not in this revision (fork PR #12 review R1 F3/F4, ISSUE_MACOS).
+/// Unix targets other than Linux: not in this revision (fork PR #12 review R1 F3/F4, screen-play-rs#2067).
 #[cfg(all(unix, not(target_os = "linux")))]
 #[allow(
     dead_code,
-    reason = "screen-play-rs#1735: macOS pipe launch is ISSUE_MACOS (posix_spawn)"
+    reason = "screen-play-rs#1735: macOS pipe launch is screen-play-rs#2067 (posix_spawn)"
 )]
 pub(crate) fn spawn_piped(
     _program: &Path,
@@ -239,7 +239,7 @@ pub(crate) fn spawn_piped(
     refuse(&args)?;
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "pipe launch on this unix target is not implemented: its pipe is not atomically close-on-exec (ISSUE_MACOS)",
+        "pipe launch on this unix target is not implemented: its pipe is not atomically close-on-exec (screen-play-rs#2067)",
     ))
 }
 
