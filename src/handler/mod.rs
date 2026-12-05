@@ -166,6 +166,11 @@ pub struct Handler {
     /// The pipe connection ended and every waiter was settled: `None` from now on.
     #[cfg(feature = "pipe-transport")]
     ended: bool,
+    /// A target's teardown requests the pipe refused at admission (its queue was full), kept as
+    /// they were and sent again once there is room (spr#2024 F13): a failed page's
+    /// `Target.closeTarget`, so the tab a caller gave up on is not left open, and a failed
+    /// re-attach's `Target.detachFromTarget`, so its session is not left alive in Chrome.
+    refused_teardowns: Vec<(TargetId, CdpRequest)>,
 }
 
 impl Handler {
@@ -229,6 +234,7 @@ impl Handler {
             sessions: Default::default(),
             conn,
             evict_command_timeout: PeriodicJob::new(config.request_timeout),
+            refused_teardowns: Vec::new(),
             next_navigation_id: 0,
             config,
             event_listeners: Default::default(),
@@ -264,7 +270,8 @@ impl Handler {
 
     /// A lifecycle for a command the handler issues on its own outside a target's setup
     /// (discovery, a refused session's detach): bounded by the configured budget, stamped now. A
-    /// failed page's close is not one of these: it gets [`Handler::setup_ctx`].
+    /// failed page's close and a failed re-attach's detach are not: they get
+    /// [`Handler::setup_ctx`].
     fn internal_ctx(&self) -> CallContext {
         #[cfg(feature = "pipe-transport")]
         if let Some(pipe) = &self.pipe {
@@ -582,6 +589,44 @@ impl Handler {
             ),
         );
         Ok(())
+    }
+
+    /// Send again each teardown request the pipe refused at admission (spr#2024 F13), oldest
+    /// first, under the setup budget as its first attempt had. Called once per pass, after the
+    /// targets were polled (see the call site for why). One still refused waits for the next pass. One whose target is gone is dropped (its
+    /// sessions went with it), and so is a close whose target is no longer closing (an explicit
+    /// re-attach took it over), and a detach whose session has already ended: Chrome would answer
+    /// it with an error, and on a pipe an error answer ends the connection for every caller
+    /// (review R2 F4). Whether any was sent.
+    fn retry_refused_teardowns(&mut self, now: Instant) -> bool {
+        if self.refused_teardowns.is_empty() {
+            return false;
+        }
+        let close = CloseTargetParams::IDENTIFIER;
+        let detach = crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER;
+        let mut sent = false;
+        for (target_id, req) in std::mem::take(&mut self.refused_teardowns) {
+            let live_session = || {
+                req.params
+                    .get("sessionId")
+                    .and_then(|id| id.as_str())
+                    .is_some_and(|id| self.sessions.contains_key(&SessionId::from(id.to_string())))
+            };
+            let wanted = self
+                .targets
+                .get(&target_id)
+                .is_some_and(|t| req.method != close || t.is_closing_page())
+                && (req.method != detach || live_session());
+            if !wanted {
+                continue;
+            }
+            let ctx = self.setup_ctx();
+            match self.submit_internal_command(target_id.clone(), req.clone(), None, now, ctx) {
+                Ok(()) => sent = true,
+                Err(_) => self.refused_teardowns.push((target_id, req)),
+            }
+        }
+        sent
     }
 
     fn submit_fetch_targets(
@@ -1434,13 +1479,28 @@ impl Stream for Handler {
                                 // A step of the target's initialization chain is setup, and so is
                                 // a failed page's close: it queues behind the setup step still on
                                 // the wire, so a shorter budget could retire it unsent and leave
-                                // the tab open (#1914 review R1 F1). Anything else it asks for (a
-                                // failed re-attach's detach) is not.
-                                let ctx = if target.is_initializing() || target.is_closing_page() {
+                                // the tab open (#1914 review R1 F1). So is a detach a target sends
+                                // on the browser's own session: a failed re-attach's detach of the
+                                // session it held. Retired unsent, it would leave that session
+                                // alive in Chrome. That retirement is not reached on a pipe by the
+                                // routes checked (spr#2024); the setup budget is a precaution.
+                                // Refused at admission, the detach is reached, and it is kept and
+                                // sent again like the close (spr#2024 F13 (2)). (A service worker's
+                                // detach goes out on its page's session; were one ever sent on the
+                                // browser's, its session is not tracked and the retry drops it.)
+                                let session_teardown = req.method
+                                    == crate::cdp::browser_protocol::target::DetachFromTargetParams::IDENTIFIER
+                                    && req.session_id.is_none();
+                                let ctx = if target.is_initializing()
+                                    || target.is_closing_page()
+                                    || session_teardown
+                                {
                                     pin.setup_ctx()
                                 } else {
                                     pin.internal_ctx()
                                 };
+                                let teardown = target.is_closing_page() || session_teardown;
+                                let kept = teardown.then(|| req.clone());
                                 if let Err(err) = pin.submit_internal_command(
                                     target.target_id().clone(),
                                     req,
@@ -1450,9 +1510,16 @@ impl Stream for Handler {
                                 ) {
                                     // Refused before any byte was written: the target's
                                     // initialization fails now instead of waiting for an answer
-                                    // that cannot come.
+                                    // that cannot come. A teardown (a failed page's close, a failed
+                                    // re-attach's detach) is kept and sent again once there is
+                                    // room (spr#2024 F13).
                                     if pin.is_pipe() {
-                                        target.on_internal_refused(&method, &err);
+                                        if let Some(req) = kept {
+                                            pin.refused_teardowns
+                                                .push((target.target_id().clone(), req));
+                                        } else {
+                                            target.on_internal_refused(&method, &err);
+                                        }
                                     }
                                 }
                             }
@@ -1514,6 +1581,16 @@ impl Stream for Handler {
             }
 
             let mut done = true;
+            // After the targets were polled, not before: a setup step refused at admission fails
+            // its target (and a refused re-attach spends its recovery budget), while a refused
+            // teardown only waits. So a slot an answer freed goes to the targets' next steps first;
+            // run ahead of them, a kept teardown took the one slot a healthy page's next step
+            // needed and that page was closed (spr#2024 F13, review R3 F7, F8). A caller's
+            // message drained earlier in the pass can still take it first; the teardown then
+            // waits for the next free slot.
+            if pin.retry_refused_teardowns(now) {
+                done = false;
+            }
             // On a pipe, how many messages this pass may still read before yielding, so a flood
             // of events cannot keep the task from its sweeps (and other tasks) forever.
             let mut read_budget = PIPE_READ_BUDGET;
@@ -2296,5 +2373,311 @@ mod setup_lifecycle_tests_1914 {
             "no initialization command after the caller was dropped; sent {on_page:?}"
         );
         the(&after, "Target.closeTarget");
+    }
+    /// spr#2024 F13 (1), from #1914 review R2. The close of a page whose caller gave up is refused
+    /// at admission when the pipe's queue is full (`MAX_ADMITTED`). Nothing issues it again once
+    /// the queue drains, so the tab stays open. Here the queue is the page's setup step on the wire
+    /// and another caller's commands behind it, all still live; once every one of them is
+    /// answered, the close must still go out.
+    #[test]
+    fn a_close_refused_by_a_full_queue_is_sent_once_the_queue_drains() {
+        use crate::cdp::browser_protocol::browser::GetVersionParams;
+        use crate::conn::pipe::MAX_ADMITTED;
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        let caller = rig.pipe.start(None);
+        let (first, mut page_rx) = page_on_the_wire(&mut rig, CallContext::of(caller));
+
+        // Another caller fills the queue behind the step, its commands live until 19 s.
+        rig.clock.advance(Duration::from_secs(9));
+        let mut answers = Vec::new();
+        for _ in 0..MAX_ADMITTED - 1 {
+            let (tx, rx) = oneshot_channel();
+            let cmd = CommandMessage::new(GetVersionParams::default(), tx).expect("command");
+            rig.tx
+                .try_send(HandlerMessage::WithContext(
+                    Box::new(HandlerMessage::Command(cmd)),
+                    CallContext::of(rig.pipe.start(None)),
+                ))
+                .expect("queued");
+            answers.push(rx);
+            assert!(rig.turn().is_empty(), "the step is still on the wire");
+        }
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "the queue is full"
+        );
+
+        // The page's caller expires: its page is to be closed, while the queue is full.
+        rig.clock
+            .advance(Duration::from_secs(1) + Duration::from_millis(1));
+        let mut after = rig.turn();
+        match page_rx.try_recv() {
+            Ok(Some(Err(CdpError::Timeout))) => {}
+            other => panic!("the waiting caller hears Timeout, got {other:?}"),
+        }
+
+        // Everything ahead of the close is answered, one at a time, before any of it expires.
+        rig.reply(&first, json!({}));
+        for _ in 0..2 * MAX_ADMITTED {
+            let calls = rig.turn();
+            if calls.is_empty() {
+                break;
+            }
+            for call in &calls {
+                if call["method"] == "Browser.getVersion" {
+                    rig.reply(
+                        call,
+                        json!({ "protocolVersion": "1.3", "product": "p", "revision": "r",
+                            "userAgent": "u", "jsVersion": "j" }),
+                    );
+                }
+            }
+            after.extend(calls);
+        }
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let answered = answers
+            .iter_mut()
+            .map(|rx| matches!(rx.try_recv(), Ok(Some(Ok(_)))))
+            .filter(|answered| *answered)
+            .count();
+        assert_eq!(
+            answered,
+            MAX_ADMITTED - 1,
+            "the other caller's commands were all answered"
+        );
+        the(&after, "Target.closeTarget");
+    }
+
+    type Answer = futures::channel::oneshot::Receiver<Result<chromiumoxide_types::Response>>;
+
+    const RECOVERED: &str = "S-1914-2";
+
+    /// Fill the queue with `MAX_ADMITTED - 1` live `Browser.getVersion` from another caller, behind
+    /// the one command on the wire; their answers.
+    fn fill_the_queue(rig: &mut Rig, on_the_wire: &str) -> Vec<Answer> {
+        use crate::cdp::browser_protocol::browser::GetVersionParams;
+        use crate::conn::pipe::MAX_ADMITTED;
+        let mut answers = Vec::new();
+        for _ in 0..MAX_ADMITTED - 1 {
+            let (tx, rx) = oneshot_channel();
+            let cmd = CommandMessage::new(GetVersionParams::default(), tx).expect("command");
+            rig.tx
+                .try_send(HandlerMessage::WithContext(
+                    Box::new(HandlerMessage::Command(cmd)),
+                    CallContext::of(rig.pipe.start(None)),
+                ))
+                .expect("queued");
+            answers.push(rx);
+            assert!(
+                rig.turn().is_empty(),
+                "the {on_the_wire} is still on the wire"
+            );
+        }
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "the queue is full"
+        );
+        answers
+    }
+
+    /// Answer every `Browser.getVersion` and `Target.detachFromTarget` the handler writes until it
+    /// writes nothing more; every call it wrote.
+    fn drain(rig: &mut Rig) -> Vec<Value> {
+        use crate::conn::pipe::MAX_ADMITTED;
+        let mut written = Vec::new();
+        for _ in 0..2 * MAX_ADMITTED {
+            let calls = rig.turn();
+            if calls.is_empty() {
+                break;
+            }
+            for call in &calls {
+                if call["method"] == "Browser.getVersion" {
+                    rig.reply(
+                        call,
+                        json!({ "protocolVersion": "1.3", "product": "p", "revision": "r",
+                            "userAgent": "u", "jsVersion": "j" }),
+                    );
+                } else if call["method"] == "Target.detachFromTarget" {
+                    rig.reply(call, json!({}));
+                }
+            }
+            written.extend(calls);
+        }
+        written
+    }
+
+    fn all_answered(answers: &mut [Answer]) -> usize {
+        answers
+            .iter_mut()
+            .map(|rx| matches!(rx.try_recv(), Ok(Some(Ok(_)))))
+            .filter(|answered| *answered)
+            .count()
+    }
+
+    /// The `Target.detachFromTarget` calls for `session` among `calls`.
+    fn detaches_of<'a>(calls: &'a [Value], session: &str) -> Vec<&'a Value> {
+        calls
+            .iter()
+            .filter(|c| {
+                c["method"] == "Target.detachFromTarget" && c["params"]["sessionId"] == session
+            })
+            .collect()
+    }
+
+    fn methods(calls: &[Value]) -> Vec<&Value> {
+        calls
+            .iter()
+            .map(|c| &c["method"])
+            .filter(|m| *m != "Browser.getVersion")
+            .collect()
+    }
+
+    /// The state of spr#2024 F13 (2): a re-attach failed with its session S-1914-2 live and its
+    /// detach was refused by the full queue. The re-attach's attach is still on the wire,
+    /// unanswered. The rig, the other caller's answers, the calls written so far, the attach.
+    fn a_refused_reattach_detach() -> (Rig, Vec<Answer>, Vec<Value>, Value) {
+        use crate::conn::pipe::MAX_ADMITTED;
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(10),
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        // The first session ends mid-initialization: the target re-attaches in place.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": SESSION, "targetId": TARGET } }));
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let reattach = the(&calls, "Target.attachToTarget");
+
+        // A caller fills the queue behind the re-attach's attach, still on the wire.
+        let answers = fill_the_queue(&mut rig, "attach");
+
+        // Chrome announces the new session before it answers the attach: the re-attach's first
+        // step meets the full queue.
+        rig.send(json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": RECOVERED, "targetInfo": target_info(true),
+            "waitingForDebugger": false } }));
+        let after = rig.turn();
+        assert_eq!(
+            rig.handler.conn.admitted_len(),
+            MAX_ADMITTED,
+            "nothing more was admitted"
+        );
+        (rig, answers, after, reattach)
+    }
+
+    /// spr#2024 F13 (2), from the fix's review R1 F1. A failed re-attach detaches the session it
+    /// still holds (`fail_initialization`). On a pipe that detach can be refused at admission: the
+    /// re-attach's first setup step follows the `Target.attachedToTarget` event, not the attach's
+    /// answer, so it can meet a full queue; it is refused, the re-attach fails with the session
+    /// live, and its detach, submitted in the same pass, is refused too. Once the queue drains, the
+    /// detach must still go out, once, or the failed session stays alive in Chrome.
+    #[test]
+    fn a_failed_reattachs_detach_refused_by_a_full_queue_is_sent_once_it_drains() {
+        use crate::conn::pipe::MAX_ADMITTED;
+        let (mut rig, mut answers, mut after, reattach) = a_refused_reattach_detach();
+
+        // The attach is answered and the caller's commands drain, before any of them expires.
+        rig.reply(&reattach, json!({ "sessionId": RECOVERED }));
+        after.extend(drain(&mut rig));
+        assert_eq!(rig.ended, None, "the connection is kept");
+        assert_eq!(
+            all_answered(&mut answers),
+            MAX_ADMITTED - 1,
+            "the other caller's commands were all answered"
+        );
+        assert_eq!(
+            detaches_of(&after, RECOVERED).len(),
+            1,
+            "the failed re-attach's session {RECOVERED} is detached once; the handler wrote {:?}",
+            methods(&after)
+        );
+    }
+
+    /// spr#2024 F13, review R2 F4. A kept detach names a session; if Chrome ends that session
+    /// itself while the detach waits for room, sending it would get an error answer, and on a
+    /// pipe that ends the connection for every caller. So it is dropped instead.
+    #[test]
+    fn a_kept_detach_whose_session_ended_meanwhile_is_not_sent() {
+        use crate::conn::pipe::MAX_ADMITTED;
+        let (mut rig, mut answers, mut after, reattach) = a_refused_reattach_detach();
+
+        // Chrome ends the failed session itself, while the queue is still full.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": RECOVERED, "targetId": TARGET } }));
+        after.extend(rig.turn());
+
+        rig.reply(&reattach, json!({ "sessionId": RECOVERED }));
+        after.extend(drain(&mut rig));
+        assert_eq!(rig.ended, None, "the connection is kept");
+        assert_eq!(
+            all_answered(&mut answers),
+            MAX_ADMITTED - 1,
+            "the other caller's commands were all answered"
+        );
+        assert!(
+            detaches_of(&after, RECOVERED).is_empty(),
+            "the ended session {RECOVERED} is not detached again; the handler wrote {:?}",
+            methods(&after)
+        );
+    }
+
+    /// spr#2024 F13, review R3 F7. A session nothing waits for (here, a second session announced
+    /// for a page that already has one) is refused while the queue is full and the page's own
+    /// setup step is on the wire. When that step is answered, the slot it frees goes to the page's
+    /// next step: the page goes on, and is not closed. The stray session's detach is refused and
+    /// not kept (review R2 F5 is left open: keeping it took that slot and closed the page).
+    #[test]
+    fn a_stray_session_refused_on_a_full_queue_does_not_close_the_page() {
+        const STRAY: &str = "S-1914-stray";
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(10),
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+        let _answers = fill_the_queue(&mut rig, "first setup step");
+
+        // A second session for the page, which waits for none: the handler refuses it.
+        rig.send(json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": STRAY, "targetInfo": target_info(true),
+            "waitingForDebugger": false } }));
+        let mut after = rig.turn();
+
+        rig.reply(&first, json!({}));
+        after.extend(drain(&mut rig));
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let mut written = methods(&after);
+        written.dedup();
+        assert!(
+            after.iter().any(|c| c["method"] == "Page.getFrameTree"),
+            "the page's next setup step went out; the handler wrote {written:?}"
+        );
+        assert!(
+            !after.iter().any(|c| c["method"] == "Target.closeTarget"),
+            "the page was not closed; the handler wrote {written:?}"
+        );
     }
 }

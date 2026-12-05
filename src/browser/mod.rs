@@ -33,6 +33,8 @@ use crate::utils;
 
 mod argument;
 mod config;
+#[cfg(feature = "pipe-transport")]
+mod pipe_launch;
 
 /// A [`Browser`] is created when chromiumoxide connects to a Chromium instance.
 #[derive(Debug)]
@@ -197,6 +199,49 @@ impl Browser {
             pipe: None,
         };
         Ok((browser, fut))
+    }
+
+    /// Launch Chrome over an owned pipe and drive it ([`Browser::connect_pipe`]): never with a
+    /// DevTools port, and nothing listens on a network endpoint (screen-play-rs#1735).
+    ///
+    /// Refused with an error that names the flag: `remote-debugging-port`,
+    /// `remote-debugging-address`, `remote-debugging-pipe` or `remote-debugging-io-pipes` in
+    /// `config`'s arguments. The transport flag is the launcher's alone.
+    ///
+    /// On unix Chrome gets `--remote-debugging-pipe` and fds 3 and 4. **Windows is not yet
+    /// usable:** its spawn returns `Unsupported` until C3 lands.
+    #[cfg(feature = "pipe-transport")]
+    pub async fn launch_pipe(
+        mut config: BrowserConfig,
+        pipe: PipeConfig,
+    ) -> Result<(Self, Handler)> {
+        if let Some(flag) = pipe_launch::refused_flag(&config.args) {
+            return Err(CdpError::ChromeMessage(format!(
+                "an owned pipe launch refuses `--{flag}`: the launcher adds its own transport and never opens a DevTools port"
+            )));
+        }
+        // Canonicalize as `launch` does, to reduce issues with sandboxing.
+        config.executable = utils::canonicalize_except_snap(config.executable).await?;
+        let mut piped = pipe_launch::spawn_piped(
+            &config.executable,
+            config.pipe_argv(),
+            config.process_envs.as_ref(),
+        )?;
+        match Self::connect_pipe(piped.reader, piped.writer, pipe) {
+            Ok((mut browser, handler)) => {
+                browser.child = Some(piped.child);
+                browser.config = Some(config);
+                Ok((browser, handler))
+            }
+            Err(e) => {
+                // Same clean-up as `launch`: never leave the process running.
+                if let Ok(None) = piped.child.try_wait() {
+                    let _ = piped.child.kill().await;
+                    let _ = piped.child.wait().await;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Drive a browser over an owned byte pipe: CDP messages delimited by NUL, as Chrome's
