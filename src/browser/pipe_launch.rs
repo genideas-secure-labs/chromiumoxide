@@ -317,7 +317,11 @@ mod tests {
                 format!("-{flag}=9222"),
                 format!("----{flag}=x"),
             ] {
-                assert_eq!(refused_flag(&[spelled.clone()]), Some(flag), "{spelled}");
+                assert_eq!(
+                    refused_flag(std::slice::from_ref(&spelled)),
+                    Some(flag),
+                    "{spelled}"
+                );
             }
         }
         assert_eq!(
