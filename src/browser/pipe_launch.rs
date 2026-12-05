@@ -65,7 +65,7 @@ pub(crate) struct PipedChild {
     pub writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
 }
 
-fn refuse(argv: &[String]) -> io::Result<()> {
+pub(crate) fn refuse(argv: &[String]) -> io::Result<()> {
     match refused_flag(argv) {
         Some(flag) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -75,6 +75,17 @@ fn refuse(argv: &[String]) -> io::Result<()> {
         )),
         None => Ok(()),
     }
+}
+
+/// The transport flag the Linux launch adds after the caller's argv.
+pub(crate) const TRANSPORT_FLAG: &str = "--remote-debugging-pipe";
+
+/// The argv Chrome is spawned with on Linux: `args`, then [`TRANSPORT_FLAG`]. The one place that
+/// composes it: [`spawn_piped`] and the public [`crate::BrowserConfig::pipe_launch_argv`] both call
+/// it, so what a caller reads is what Chrome is given.
+pub(crate) fn launch_argv(mut args: Vec<String>) -> Vec<String> {
+    args.push(TRANSPORT_FLAG.to_string());
+    args
 }
 
 /// Spawn `program` with `args` (the final argv, without the transport flag) over a pipe.
@@ -105,7 +116,7 @@ pub(crate) fn spawn_piped(
     let (cin, cout) = (child_in.as_raw_fd(), child_out.as_raw_fd());
 
     let mut cmd = crate::async_process::Command::new(program);
-    cmd.args(args).arg("--remote-debugging-pipe");
+    cmd.args(launch_argv(args));
     if let Some(envs) = envs {
         cmd.envs(envs);
     }
@@ -419,6 +430,53 @@ mod tests {
                 ],
                 "the caller's argv, then exactly one transport flag"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The public accessor (lead 11273, for the W absence test) returns exactly the argv the
+        /// spawned child gets: both come from `launch_argv`. A refused switch errs in both.
+        #[tokio::test]
+        async fn the_public_pipe_launch_argv_is_the_argv_chrome_is_given() {
+            let dir = scratch("accessor");
+            let argv_out = dir.join("argv");
+            let exe = fake_chrome(&dir);
+            let config = crate::BrowserConfig::builder()
+                .chrome_executable(&exe)
+                .arg("user-data-dir=/x")
+                .build()
+                .unwrap();
+            let read = config.pipe_launch_argv().expect("accessor");
+            let envs = HashMap::from([("ARGV_OUT".to_string(), argv_out.display().to_string())]);
+            let mut piped = spawn_piped(&exe, config.pipe_argv(), Some(&envs)).expect("spawn");
+            drop(piped.writer);
+            let _ = tokio::time::timeout(HANG_GUARD, piped.child.wait()).await;
+            let given: Vec<String> = std::fs::read_to_string(&argv_out)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            assert_eq!(read, given, "ACCESSOR_DIFFERS_FROM_SPAWNED_ARGV");
+            assert_eq!(
+                read.iter()
+                    .filter(|a| a.as_str() == "--remote-debugging-pipe")
+                    .count(),
+                1,
+                "{read:?}"
+            );
+            assert!(
+                !read.iter().any(|a| a.contains("remote-debugging-port")),
+                "ACCESSOR_HAS_PORT: {read:?}"
+            );
+
+            let refused = crate::BrowserConfig::builder()
+                .chrome_executable(&exe)
+                .arg("remote-debugging-port=9222")
+                .build()
+                .unwrap();
+            let err = refused
+                .pipe_launch_argv()
+                .expect_err("ACCESSOR_ACCEPTED_A_PORT");
+            assert!(err.to_string().contains("remote-debugging-port"), "{err}");
             let _ = std::fs::remove_dir_all(&dir);
         }
 

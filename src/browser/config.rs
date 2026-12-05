@@ -393,6 +393,19 @@ impl BrowserConfig {
         self.final_args().into_iter().collect()
     }
 
+    /// The argv [`crate::Browser::launch_pipe`] gives Chrome on Linux, transport flag included,
+    /// built by the same function the spawn uses — so a caller can assert what Chrome is given
+    /// (for instance, that it carries no `remote-debugging-port`). Errs, naming the switch, where
+    /// `launch_pipe` would refuse: a `remote-debugging-*` switch in this config's arguments.
+    /// Other platforms add their transport differently (screen-play-rs#1735 C3, #2067); on them
+    /// this is the Linux argv, not theirs.
+    #[cfg(feature = "pipe-transport")]
+    pub fn pipe_launch_argv(&self) -> io::Result<Vec<String>> {
+        let args = self.pipe_argv();
+        super::pipe_launch::refuse(&args)?;
+        Ok(super::pipe_launch::launch_argv(args))
+    }
+
     /// Every argument both launches share: the caller's, the defaults it did not override, and
     /// the ones this config's fields imply. Neither a DevTools port nor a pipe flag.
     fn final_args(&self) -> ArgsBuilder {
