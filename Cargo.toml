@@ -44,9 +44,6 @@ reqwest = { version = "0.13", default-features = false }
 [target.'cfg(unix)'.dependencies]
 # The unix pipe launch places its two pipe ends on fds 3 and 4 in the child (screen-play-rs#1735 C5).
 libc = { version = "0.2", optional = true }
-# The parent ends of that pipe are tokio unix pipes, so the pipe launch needs tokio's `net`, on unix
-# only (fork PR #12 review). Renamed so `pipe-transport` can turn it on per target.
-tokio-unix-net = { package = "tokio", version = "1", default-features = false, features = ["net"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
@@ -64,7 +61,12 @@ fetcher = ["chromiumoxide_fetcher"]
 bytes = ["dep:bytes"]
 # A CDP connection over an owned byte pipe instead of a WebSocket (screen-play-rs#1735, B1).
 # Default off: it adds `Browser::connect_pipe` and nothing selects it.
-pipe-transport = ["dep:tokio-unix-net", "dep:libc"]
+# `tokio/net` gives the unix pipe launch its tokio unix pipes. It adds nothing to the graph on any
+# target: `async-tungstenite` (the WebSocket transport, always a dependency) already enables
+# tokio's `net` everywhere (`cargo tree -e features -i tokio`, linux and windows-msvc, measured for
+# fork PR #12 R1). A unix-only rename of tokio is refused by cargo ("depends on crate tokio
+# multiple times with different names"), and cargo has no per-target features.
+pipe-transport = ["tokio/net", "dep:libc"]
 
 rustls = ["chromiumoxide_fetcher/rustls"]
 native-tls = ["chromiumoxide_fetcher/native-tls"]

@@ -304,17 +304,33 @@ mod tests {
     fn a_refused_flag_given_as_one_string_arg_is_refused_in_the_rendered_argv() {
         use crate::browser::argument::{Arg, ArgsBuilder};
         for (given, flag) in [
-            (Arg::from("remote-debugging-port=9222"), "remote-debugging-port"),
-            (Arg::from("remote-debugging-address=0.0.0.0"), "remote-debugging-address"),
+            (
+                Arg::from("remote-debugging-port=9222"),
+                "remote-debugging-port",
+            ),
+            (
+                Arg::from("remote-debugging-address=0.0.0.0"),
+                "remote-debugging-address",
+            ),
             (Arg::from("remote-debugging-pipe"), "remote-debugging-pipe"),
-            (Arg::from("remote-debugging-io-pipes=3,4"), "remote-debugging-io-pipes"),
-            (Arg::value("remote-debugging-port", 9222), "remote-debugging-port"),
+            (
+                Arg::from("remote-debugging-io-pipes=3,4"),
+                "remote-debugging-io-pipes",
+            ),
+            (
+                Arg::value("remote-debugging-port", 9222),
+                "remote-debugging-port",
+            ),
             (Arg::key("remote-debugging-pipe"), "remote-debugging-pipe"),
         ] {
             let mut builder = ArgsBuilder::new();
             builder.args([given.clone()]);
             let rendered: Vec<String> = builder.into_iter().collect();
-            assert_eq!(refused_flag(&rendered), Some(flag), "{given:?} -> {rendered:?}");
+            assert_eq!(
+                refused_flag(&rendered),
+                Some(flag),
+                "{given:?} -> {rendered:?}"
+            );
         }
     }
 
@@ -428,7 +444,11 @@ mod tests {
             // F_DUPFD (not F_DUPFD_CLOEXEC): the new fd is inheritable.
             // SAFETY: `null` is open; the returned fd is closed below.
             let sentinel = unsafe {
-                libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&null), libc::F_DUPFD, SENTINEL)
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(&null),
+                    libc::F_DUPFD,
+                    SENTINEL,
+                )
             };
             assert_eq!(sentinel, SENTINEL, "SENTINEL_NOT_PLACED: got fd {sentinel}");
             let envs = HashMap::from([("FDS_OUT".to_string(), fds_out.display().to_string())]);
@@ -447,7 +467,10 @@ mod tests {
             let listed = std::fs::read_to_string(&fds_out).unwrap();
             let fds: Vec<&str> = listed.split_whitespace().collect();
             for wanted in ["3", "4"] {
-                assert!(fds.contains(&wanted), "PIPE_FD_MISSING: {wanted} not in {fds:?}");
+                assert!(
+                    fds.contains(&wanted),
+                    "PIPE_FD_MISSING: {wanted} not in {fds:?}"
+                );
             }
             assert!(
                 !fds.contains(&SENTINEL.to_string().as_str()),
@@ -484,10 +507,19 @@ mod tests {
                 libc::close(2);
             }
             let outcome: Result<(), String> = async {
-                let mut piped = spawn_piped(&fake, Vec::new(), Some(&envs)).map_err(|e| format!("spawn: {e}"))?;
+                let mut piped = spawn_piped(&fake, Vec::new(), Some(&envs))
+                    .map_err(|e| format!("spawn: {e}"))?;
                 let frame = b"closed-stdio\0";
-                piped.writer.write_all(frame).await.map_err(|e| format!("write: {e}"))?;
-                piped.writer.flush().await.map_err(|e| format!("flush: {e}"))?;
+                piped
+                    .writer
+                    .write_all(frame)
+                    .await
+                    .map_err(|e| format!("write: {e}"))?;
+                piped
+                    .writer
+                    .flush()
+                    .await
+                    .map_err(|e| format!("flush: {e}"))?;
                 let mut back = vec![0u8; frame.len()];
                 match tokio::time::timeout(HANG_GUARD, piped.reader.read_exact(&mut back)).await {
                     Err(_) => return Err("ECHO_TIMEOUT".into()),
@@ -568,7 +600,10 @@ mod tests {
                     "REFUSAL_DOES_NOT_NAME_THE_SWITCH: {given}: {err}"
                 );
             }
-            assert!(!ran.exists(), "PROGRAM_RAN: a refused launch started the program");
+            assert!(
+                !ran.exists(),
+                "PROGRAM_RAN: a refused launch started the program"
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
 
