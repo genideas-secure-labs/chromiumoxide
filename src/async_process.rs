@@ -48,6 +48,11 @@ impl Command {
         self
     }
 
+    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
+        self.inner.stdin(cfg);
+        self
+    }
+
     pub fn stdout<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
         self.inner.stdout(cfg);
         self
@@ -55,6 +60,22 @@ impl Command {
 
     pub fn stderr<T: Into<Stdio>>(&mut self, cfg: T) -> &mut Self {
         self.inner.stderr(cfg);
+        self
+    }
+
+    /// Run `f` in the child between `fork` and `exec` (see tokio's `Command::pre_exec`).
+    ///
+    /// # Safety
+    ///
+    /// `f` runs in a forked child of a possibly multi-threaded process: it may only call
+    /// async-signal-safe functions, and must not allocate or take locks.
+    #[cfg(all(unix, feature = "pipe-transport"))]
+    pub unsafe fn pre_exec<F>(&mut self, f: F) -> &mut Self
+    where
+        F: FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    {
+        // SAFETY: forwarded; the caller upholds the contract above.
+        unsafe { self.inner.pre_exec(f) };
         self
     }
 
