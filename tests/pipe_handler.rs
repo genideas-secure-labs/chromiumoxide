@@ -1388,7 +1388,8 @@ async fn find_element_on_an_absent_selector_fails_and_the_page_goes_on() {
     );
     let after = tokio::time::timeout(PROMPT, page.execute(eval("AFTER-MARK")))
         .await
-        .expect("the next call settles in time");
+        .expect("the next call settles in time")
+        .map(|_| ());
     assert!(
         after.is_ok(),
         "the next command on the same page: {after:?}"
@@ -1412,11 +1413,15 @@ async fn a_call_racing_a_navigation_fails_and_the_page_goes_on() {
         Err(CdpError::Chrome(err)) => {
             assert_eq!(err.message, "Cannot find context with specified id")
         }
-        other => panic!("a stale context gives Chrome's error, got {other:?}"),
+        other => panic!(
+            "a stale context gives Chrome's error, got {:?}",
+            other.map(|_| ())
+        ),
     }
     let after = tokio::time::timeout(PROMPT, page.execute(eval("AFTER-MARK")))
         .await
-        .expect("the next call settles in time");
+        .expect("the next call settles in time")
+        .map(|_| ());
     assert!(
         after.is_ok(),
         "the next command on the same page: {after:?}"
