@@ -1425,6 +1425,44 @@ async fn a_call_racing_a_navigation_fails_and_the_page_goes_on() {
     close_cleanly(f).await;
 }
 
+/// A page whose initialization Chrome refuses fails that page (screen-play-rs#1035), and on a pipe
+/// the connection goes on (screen-play-rs#2154). The handler closes the target by id on the
+/// browser's own session, as on a WebSocket, and the browser still answers. Before #2154 the
+/// refusal ended the connection, so the target was never closed and every later call failed.
+/// Mutation: end the connection after delivering an error answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_whose_initialization_is_refused_is_closed_and_the_connection_goes_on() {
+    // With its quotes, the method name and nothing longer.
+    const PAGE_ENABLE: &str = "\"Page.enable\"";
+    let mut f = start(Opts::default(), |s| s.withheld.push(PAGE_ENABLE.into()));
+    tokio::time::timeout(PROMPT, f.browser.fetch_targets())
+        .await
+        .expect("fetch_targets in time")
+        .expect("fetch_targets");
+    eventually("the page's first initialization step on the wire", || {
+        f.peer.saw_call(PAGE_ENABLE)
+    })
+    .await;
+    f.peer.release_error(PAGE_ENABLE);
+    eventually(
+        "the refused page closed by id on the browser session",
+        || {
+            f.peer.calls().iter().any(|c| {
+                c["method"] == "Target.closeTarget"
+                    && c["params"]["targetId"] == PAGE_TARGET
+                    && c["sessionId"].is_null()
+            })
+        },
+    )
+    .await;
+    let version = tokio::time::timeout(PROMPT, f.browser.version())
+        .await
+        .expect("the next call settles in time");
+    assert!(version.is_ok(), "the browser still answers: {version:?}");
+    assert!(!f.driver.is_finished(), "the handler is still running");
+    close_cleanly(f).await;
+}
+
 /// The deadline starts at the API call's first poll, before the handler has even received it:
 /// with the handler held, a short-budget call times out at its own deadline, and once the
 /// handler resumes, no byte of it is written; the live call and the connection are unharmed.
