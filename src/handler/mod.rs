@@ -2008,6 +2008,16 @@ mod setup_lifecycle_tests_1914 {
             self.send(msg);
         }
 
+        /// Answer `call` with a CDP error, as Chrome does when it refuses a command.
+        fn refuse(&mut self, call: &Value, message: &str) {
+            let mut msg =
+                json!({ "id": call["id"], "error": { "code": -32000, "message": message } });
+            if let Some(session) = call.get("sessionId") {
+                msg["sessionId"] = session.clone();
+            }
+            self.send(msg);
+        }
+
         /// Answer target discovery, the handler's first command.
         fn discover(&mut self) {
             let calls = self.turn();
@@ -2636,6 +2646,73 @@ mod setup_lifecycle_tests_1914 {
             detaches_of(&after, RECOVERED).is_empty(),
             "the ended session {RECOVERED} is not detached again; the handler wrote {:?}",
             methods(&after)
+        );
+    }
+
+    /// chromiumoxide#13, edge from C1's spr#2024 #11 R2 argument (C2, coord 18360). That argument
+    /// held "a re-attach step Chrome refuses cannot happen on a pipe" because any error answer
+    /// ended the connection. Now the error goes to the step: the re-attach fails, its session is
+    /// detached once on the browser session (`fail_initialization`), and the connection goes on.
+    /// Mutation: end the connection after delivering an error answer.
+    #[test]
+    fn a_reattach_whose_first_step_is_refused_detaches_its_session_and_the_connection_goes_on() {
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: Duration::from_secs(10),
+            setup_timeout: Duration::from_secs(30),
+            ..HandlerConfig::default()
+        });
+        rig.discover();
+        rig.target_created();
+        let calls = rig.turn();
+        let attach = the(&calls, "Target.attachToTarget");
+        rig.attached(&attach);
+        let calls = rig.turn();
+        let first = the(&calls, "Page.enable");
+
+        // The first session ends mid-initialization: the target re-attaches in place.
+        rig.send(json!({ "method": "Target.detachedFromTarget",
+            "params": { "sessionId": SESSION, "targetId": TARGET } }));
+        rig.reply(&first, json!({}));
+        let calls = rig.turn();
+        let reattach = the(&calls, "Target.attachToTarget");
+
+        // Chrome announces the new session; the re-attach sends its first step on it.
+        rig.send(json!({ "method": "Target.attachedToTarget", "params": {
+            "sessionId": RECOVERED, "targetInfo": target_info(true),
+            "waitingForDebugger": false } }));
+        let calls = rig.turn();
+        let step = calls
+            .iter()
+            .find(|c| c["sessionId"] == RECOVERED)
+            .cloned()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the re-attach sent no step on {RECOVERED}; the handler wrote {:?}",
+                    methods(&calls)
+                )
+            });
+
+        // Chrome refuses that step.
+        rig.refuse(&step, "Could not find session with given id");
+        let mut after = rig.turn();
+        assert_eq!(
+            rig.ended, None,
+            "the error answer did not end the connection"
+        );
+        rig.reply(&reattach, json!({ "sessionId": RECOVERED }));
+        after.extend(drain(&mut rig));
+        assert_eq!(rig.ended, None, "the connection is kept");
+        let detaches = detaches_of(&after, RECOVERED);
+        assert_eq!(
+            detaches.len(),
+            1,
+            "the failed re-attach's session {RECOVERED} is detached once; the handler wrote {:?}",
+            methods(&after)
+        );
+        assert!(
+            detaches[0].get("sessionId").is_none(),
+            "the detach goes on the browser session, not the failed one: {}",
+            detaches[0]
         );
     }
 
