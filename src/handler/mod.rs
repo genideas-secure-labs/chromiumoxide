@@ -516,9 +516,10 @@ impl Handler {
                 }
                 PendingRequest::CloseBrowser(tx) => {
                     // On a pipe, an error answer is the caller's error, and the browser is not
-                    // closing: the connection then ends with `ProtocolError`, as for any CDP
-                    // error answer on a pipe (codex R1 F3 on chromiumoxide#10). The WebSocket
-                    // path keeps its behaviour from before the pipe: any answer counts as closed.
+                    // closing: the caller gets that error and the connection goes on, as after any
+                    // CDP error answer on a pipe (codex R1 F3 on chromiumoxide#10,
+                    // screen-play-rs#2154). The WebSocket path keeps its behaviour from before the
+                    // pipe: any answer counts as closed.
                     #[cfg(feature = "pipe-transport")]
                     if self.is_pipe() {
                         if let Some(err) = resp.error {
@@ -596,8 +597,8 @@ impl Handler {
     /// targets were polled (see the call site for why). One still refused waits for the next pass. One whose target is gone is dropped (its
     /// sessions went with it), and so is a close whose target is no longer closing (an explicit
     /// re-attach took it over), and a detach whose session has already ended: Chrome would answer
-    /// it with an error, and on a pipe an error answer ends the connection for every caller
-    /// (review R2 F4). Whether any was sent.
+    /// it with an error (review R2 F4; until screen-play-rs#2154 that error also ended a pipe for
+    /// every caller). Whether any was sent.
     fn retry_refused_teardowns(&mut self, now: Instant) -> bool {
         if self.refused_teardowns.is_empty() {
             return false;
@@ -2611,8 +2612,8 @@ mod setup_lifecycle_tests_1914 {
     }
 
     /// spr#2024 F13, review R2 F4. A kept detach names a session; if Chrome ends that session
-    /// itself while the detach waits for room, sending it would get an error answer, and on a
-    /// pipe that ends the connection for every caller. So it is dropped instead.
+    /// itself while the detach waits for room, sending it would get an error answer (until
+    /// screen-play-rs#2154 that also ended a pipe for every caller). So it is dropped instead.
     #[test]
     fn a_kept_detach_whose_session_ended_meanwhile_is_not_sent() {
         use crate::conn::pipe::MAX_ADMITTED;

@@ -154,10 +154,6 @@ pub enum PipeClosed {
     /// unknown.
     #[error("a sent command was cancelled; its effect is unknown")]
     ActiveCancelled,
-    /// The browser answered a command with a CDP error. The caller of that command gets the error;
-    /// the connection ends rather than guess what the browser did.
-    #[error("the browser answered a command with an error")]
-    ProtocolError,
 }
 
 impl From<Canceled> for CdpError {

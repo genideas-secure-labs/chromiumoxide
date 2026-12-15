@@ -37,6 +37,10 @@ use chromiumoxide::types::{Command, Method, MethodId};
 use chromiumoxide::{Browser, Handler, Page};
 
 const PAGE_TARGET: &str = "PAGE-TARGET-1";
+/// A selector the scripted page does not have.
+const ABSENT_SELECTOR: &str = "#absent";
+/// An expression the scripted page answers as Chrome answers a call that raced a navigation.
+const STALE_CONTEXT_MARK: &str = "STALE-CONTEXT-MARK";
 const PAGE_SESSION: &str = "PAGE-SESSION-1";
 const PAGE_FRAME: &str = "PAGE-FRAME-1";
 
@@ -109,7 +113,32 @@ fn answer(call: &Value, navigations: &mut usize, never_load: bool) -> Vec<Value>
     let id = call["id"].clone();
     let session = call["sessionId"].as_str();
     let result = |r: Value| tagged(json!({ "id": id, "result": r }), session);
+    // Chrome's own error answers, as measured on a pipe (screen-play-rs#2154).
+    let chrome_error = |message: &str| {
+        tagged(
+            json!({ "id": id, "error": { "code": -32000, "message": message } }),
+            session,
+        )
+    };
     match call["method"].as_str().unwrap_or_default() {
+        "DOM.getDocument" => vec![result(json!({ "root": {
+            "nodeId": 1, "backendNodeId": 1, "nodeType": 9, "nodeName": "#document",
+            "localName": "", "nodeValue": "", "childNodeCount": 0,
+        }}))],
+        // An absent selector matches node 0, and describing node 0 is Chrome's error.
+        "DOM.querySelector" if call["params"]["selector"] == ABSENT_SELECTOR => {
+            vec![result(json!({ "nodeId": 0 }))]
+        }
+        "DOM.describeNode" if call["params"]["nodeId"] == 0 => {
+            vec![chrome_error("Could not find node with given id")]
+        }
+        "Runtime.evaluate"
+            if call["params"]["expression"]
+                .as_str()
+                .is_some_and(|e| e.contains(STALE_CONTEXT_MARK)) =>
+        {
+            vec![chrome_error("Cannot find context with specified id")]
+        }
         "Target.getTargets" => vec![result(
             json!({ "targetInfos": [target_info(PAGE_TARGET, "page", false)] }),
         )],
@@ -590,6 +619,18 @@ async fn joined<T>(h: JoinHandle<T>) -> T {
         .await
         .expect("the call did not settle")
         .expect("the call panicked")
+}
+
+/// Close the browser with an ordinary answer and wait for the handler: it ends, and it yielded no
+/// error item on the way. An error answer that had ended the pipe would have been one.
+async fn close_cleanly(mut f: Fixture) {
+    tokio::time::timeout(PROMPT, f.browser.close())
+        .await
+        .expect("close settles in time")
+        .expect("an ordinary close");
+    let (mut handler, errs) = f.driver.join().await;
+    assert!(errs.is_empty(), "the handler yielded {errs:?}");
+    assert_stays_ended(&mut handler);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1287,10 +1328,12 @@ async fn handler_queue_refusal_is_not_a_panic() {
     );
 }
 
-/// A valid CDP error answer goes to its caller; the connection then ends rather than guess what
-/// the browser did, and the call queued behind it fails with the connection.
+/// A valid CDP error answer goes to its caller, and the connection goes on (screen-play-rs#2154):
+/// the call queued behind it is written and answered, and the handler yields no error item. Before
+/// #2154 the connection ended here, so the queued call failed with it. Mutation: end the
+/// connection after delivering an error answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cdp_error_reply_is_terminally_safe() {
+async fn a_cdp_error_answer_goes_to_its_caller_and_the_connection_goes_on() {
     let mut f = start(Opts::default(), |s| s.withheld.push("ERR-MARK".into()));
     let page = adopt(&mut f).await;
     let a = tokio::spawn({
@@ -1300,7 +1343,7 @@ async fn cdp_error_reply_is_terminally_safe() {
     eventually("A on the wire", || f.peer.saw_call("ERR-MARK")).await;
     let q = tokio::spawn({
         let page = page.clone();
-        async move { page.execute(eval("QERR-MARK")).await.map(|_| ()) }
+        async move { page.execute(eval("QUEUED-MARK")).await.map(|_| ()) }
     });
     settle().await;
     f.peer.release_error("ERR-MARK");
@@ -1309,19 +1352,77 @@ async fn cdp_error_reply_is_terminally_safe() {
         Err(CdpError::Chrome(err)) => assert_eq!(err.message, "scripted failure"),
         other => panic!("A gets its method error, got {other:?}"),
     }
-    let res = joined(q).await;
-    assert_eq!(
-        res.as_ref().err().and_then(closed),
-        Some(PipeClosed::ProtocolError),
-        "the queued call fails with the connection: {res:?}"
+    let queued = joined(q).await;
+    assert!(
+        queued.is_ok(),
+        "the call queued behind the error answer is answered: {queued:?}"
     );
-    let (mut handler, errs) = f.driver.join().await;
-    assert_eq!(
-        errs.iter().map(closed).collect::<Vec<_>>(),
-        vec![Some(PipeClosed::ProtocolError)]
+    assert!(
+        f.peer.raw_contains("QUEUED-MARK"),
+        "the queued call was written"
     );
-    assert_stays_ended(&mut handler);
-    assert!(!f.peer.raw_contains("QERR-MARK"));
+    assert!(!f.driver.is_finished(), "the handler is still running");
+    close_cleanly(f).await;
+}
+
+/// An absent selector, as Chrome answers it (measured over a pipe, screen-play-rs#2154):
+/// `DOM.querySelector` gives node 0 and `DOM.describeNode` on node 0 answers "-32000 Could not find
+/// node with given id". `find_element` fails with that error, and the next command on the same
+/// page succeeds. Mutation: end the connection after delivering an error answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn find_element_on_an_absent_selector_fails_and_the_page_goes_on() {
+    let mut f = start(Opts::default(), |_| {});
+    let page = adopt(&mut f).await;
+    let found = tokio::time::timeout(PROMPT, page.find_element(ABSENT_SELECTOR))
+        .await
+        .expect("find_element settles in time");
+    match found {
+        Err(CdpError::Chrome(err)) => {
+            assert_eq!(err.message, "Could not find node with given id")
+        }
+        other => panic!("an absent selector gives Chrome's error, got {other:?}"),
+    }
+    assert!(
+        f.peer.saw_call("DOM.describeNode"),
+        "the lookup reached describeNode"
+    );
+    let after = tokio::time::timeout(PROMPT, page.execute(eval("AFTER-MARK")))
+        .await
+        .expect("the next call settles in time");
+    assert!(
+        after.is_ok(),
+        "the next command on the same page: {after:?}"
+    );
+    assert!(!f.driver.is_finished(), "the handler is still running");
+    close_cleanly(f).await;
+}
+
+/// A call that raced a navigation, as Chrome answers it (measured over a pipe,
+/// screen-play-rs#2154): "-32000 Cannot find context with specified id". The caller gets that
+/// error, and the next command on the same page succeeds. Mutation: end the connection after
+/// delivering an error answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_racing_a_navigation_fails_and_the_page_goes_on() {
+    let mut f = start(Opts::default(), |_| {});
+    let page = adopt(&mut f).await;
+    let raced = tokio::time::timeout(PROMPT, page.execute(eval(STALE_CONTEXT_MARK)))
+        .await
+        .expect("the call settles in time");
+    match raced {
+        Err(CdpError::Chrome(err)) => {
+            assert_eq!(err.message, "Cannot find context with specified id")
+        }
+        other => panic!("a stale context gives Chrome's error, got {other:?}"),
+    }
+    let after = tokio::time::timeout(PROMPT, page.execute(eval("AFTER-MARK")))
+        .await
+        .expect("the next call settles in time");
+    assert!(
+        after.is_ok(),
+        "the next command on the same page: {after:?}"
+    );
+    assert!(!f.driver.is_finished(), "the handler is still running");
+    close_cleanly(f).await;
 }
 
 /// The deadline starts at the API call's first poll, before the handler has even received it:
@@ -1764,8 +1865,9 @@ async fn a_closed_browser_releases_the_pipe_while_the_handler_is_held() {
 }
 
 /// An error answer to `Browser.close` reaches the caller as that error, not as a successful
-/// close; and, like any CDP error answer on a pipe, it ends the connection with
-/// `ProtocolError`, releasing the writer while the handler is still held (codex R1 F2 + F3).
+/// close (codex R1 F2 + F3 on chromiumoxide#10). The browser is not closing, so the connection
+/// goes on (screen-play-rs#2154): it still answers, and a second close with an ordinary answer
+/// ends it cleanly. Mutation: end the connection after delivering an error answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_error_answer_to_browser_close_is_the_callers_error() {
     let mut f = start(Opts::default(), |s| s.withheld.push("Browser.close".into()));
@@ -1779,17 +1881,15 @@ async fn an_error_answer_to_browser_close_is_the_callers_error() {
         Err(CdpError::Chrome(err)) => assert_eq!(err.message, "scripted failure"),
         other => panic!("an error answer to Browser.close was reported as {other:?}"),
     }
-    let (mut handler, errs) = f.driver.join().await;
-    assert_eq!(
-        errs.iter().map(closed).collect::<Vec<_>>(),
-        vec![Some(PipeClosed::ProtocolError)],
-        "a CDP error answer ends the pipe with ProtocolError"
+    settle().await;
+    assert!(
+        !f.driver.is_finished(),
+        "an error answer to Browser.close ended the connection"
     );
-    eventually(
-        "the browser's writer is dropped while the handler is still held",
-        || f.peer.eof(),
-    )
-    .await;
-    assert_stays_ended(&mut handler);
-    drop(handler);
+    assert!(!f.peer.eof(), "the browser's writer is still open");
+    let version = tokio::time::timeout(PROMPT, f.browser.version())
+        .await
+        .expect("the next call settles in time");
+    assert!(version.is_ok(), "the connection still answers: {version:?}");
+    close_cleanly(f).await;
 }
