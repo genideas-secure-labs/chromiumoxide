@@ -15,7 +15,8 @@
 //!   one was answered. Events flow in both directions of that: reading never waits for a write.
 //! * **Absolute deadlines, honest cancellation.** Each command carries the lifecycle its caller
 //!   stamped ([`crate::cmd::lifecycle`]). A queued command whose caller expired or stopped waiting
-//!   is dropped with zero bytes written and reported through [`Connection::take_retired`]. Once
+//!   is dropped with zero bytes written and reported through [`Connection::take_retired`]; one the
+//!   owner marked essential ([`Connection::end_if_dropped_unsent`]) ends the connection instead. Once
 //!   any byte of a command was written, its effect cannot be taken back: if its caller expires or
 //!   stops waiting before the answer, the connection ends ([`PipeClosed::ActiveExpired`],
 //!   [`PipeClosed::ActiveCancelled`]) instead of pretending nothing happened.
@@ -161,6 +162,9 @@ pub(crate) struct PipeIo {
     scratch: Box<[u8]>,
     /// Commands dropped with zero bytes written, for the owner to settle.
     retired: Vec<CallId>,
+    /// A command the connection cannot go on without, and the reason it ends with the moment that
+    /// command is dropped unsent ([`Connection::end_if_dropped_unsent`]).
+    essential: Option<(CallId, PipeClosed)>,
     /// The next id to allocate; `None` once every id was used.
     next_id: Option<usize>,
     timer: Option<(Instant, Sleep)>,
@@ -193,6 +197,7 @@ impl PipeIo {
             rbuf: Vec::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             retired: Vec::new(),
+            essential: None,
             next_id: Some(0),
             timer: None,
             state: State::Open,
@@ -318,7 +323,18 @@ impl PipeIo {
                 Verdict::End(reason) => return Err(reason),
             }
         }
-        Ok(())
+        self.essential_dropped()
+    }
+
+    /// `Err` with its reason once the essential command is among those dropped unsent, checked
+    /// wherever a command is dropped: the connection then ends before any later command is
+    /// written or any frame read, so nothing that depends on that command reaches the owner
+    /// (codex R3 F1 on chromiumoxide#13).
+    fn essential_dropped(&self) -> Result<(), PipeClosed> {
+        match self.essential {
+            Some((id, reason)) if self.retired.contains(&id) => Err(reason),
+            _ => Ok(()),
+        }
     }
 
     /// Write and flush the command on the wire, taking the next from the queue when none is.
@@ -349,6 +365,7 @@ impl PipeIo {
                         let id = f.out.id;
                         self.in_flight = None;
                         self.retired.push(id);
+                        self.essential_dropped()?;
                         continue;
                     }
                     Verdict::End(reason) => return Err(reason),
@@ -613,6 +630,16 @@ impl<T: EventMessage> Connection<T> {
                 reason
             }
             Io::Ws(_) => reason,
+        }
+    }
+
+    /// End the connection with `reason` the moment the command `id` is dropped unsent (zero bytes
+    /// written), before any later command is written or any frame read. For a command nothing
+    /// else works without: target discovery (codex R3 F1 on chromiumoxide#13). On a WebSocket
+    /// connection this does nothing.
+    pub(crate) fn end_if_dropped_unsent(&mut self, id: CallId, reason: PipeClosed) {
+        if let Io::Pipe(pipe) = &mut self.io {
+            pipe.essential = Some((id, reason));
         }
     }
 

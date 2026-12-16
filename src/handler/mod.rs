@@ -171,11 +171,12 @@ pub struct Handler {
     /// chromiumoxide#13).
     #[cfg(feature = "pipe-transport")]
     discovery: Option<CallId>,
-    /// Target discovery failed — Chrome refused it (codex R1 F1 on chromiumoxide#13), or it ran
-    /// out of time before any byte of it was written (codex R2 F2): the pipe ends for that reason
-    /// at the end of the step that learned it. Without discovery no target is ever announced, so
-    /// a page could never be set up, and an answer to `Target.createTarget` naming a target no
-    /// event announced reached `panic!("Created target not present")`.
+    /// Chrome refused target discovery (codex R1 F1 on chromiumoxide#13): the pipe ends for that
+    /// reason right after that answer. Without discovery no target is ever announced, so a page
+    /// could never be set up, and an answer to `Target.createTarget` naming a target no event
+    /// announced reached `panic!("Created target not present")`. A discovery dropped unsent ends
+    /// the connection itself, in the transport, before anything else is read (`new_pipe`; codex
+    /// R2 F2, R3 F1).
     #[cfg(feature = "pipe-transport")]
     discovery_failed: Option<crate::error::PipeClosed>,
     /// A target's teardown requests the pipe refused at admission (its queue was full), kept as
@@ -224,6 +225,10 @@ impl Handler {
             serde_json::to_value(discover)?,
             CallContext::of(pipe.start(None)),
         )?;
+        // Dropped unsent, discovery ends the connection at once, before any later command is
+        // written or answer read: an answer read in that same poll could otherwise name a target no
+        // event announced (codex R3 F1 on chromiumoxide#13).
+        conn.end_if_dropped_unsent(discovery, crate::error::PipeClosed::DiscoveryExpired);
         let mut handler = Self::build(conn, rx, config);
         handler.pipe = Some(pipe);
         handler.discovery = Some(discovery);
@@ -1380,14 +1385,6 @@ impl Handler {
     fn sweep_pipe(&mut self, now: Instant) -> bool {
         let mut marked = false;
         for call in self.conn.take_retired() {
-            // Discovery has no pending command; dropped unsent, the connection would go on with
-            // discovery never enabled (codex R2 F2 on chromiumoxide#13).
-            if self.discovery == Some(call) {
-                self.discovery = None;
-                self.discovery_failed = Some(crate::error::PipeClosed::DiscoveryExpired);
-                marked = true;
-                continue;
-            }
             if let Some((req, _, _)) = self.pending_commands.remove(&call) {
                 self.fail_request(req, || CdpError::Timeout);
                 marked = true;
@@ -1850,10 +1847,6 @@ impl Stream for Handler {
                 #[cfg(feature = "pipe-transport")]
                 if pin.sweep_pipe(now) {
                     done = false;
-                }
-                #[cfg(feature = "pipe-transport")]
-                if let Some(end) = pin.end_if_discovery_failed(cx) {
-                    return end;
                 }
                 if read_budget == 0 {
                     // Yielded with input possibly left: come back right away.
@@ -2910,7 +2903,8 @@ mod setup_lifecycle_tests_1914 {
     /// reason. Before, the pipe dropped the call unsent and the handler went on with discovery
     /// never enabled: the page's `Target.createTarget` went out, and an answer naming a target no
     /// event announced reached `panic!("Created target not present")`.
-    /// Mutation: leave a retired discovery call unhandled.
+    /// Mutation: do not mark discovery essential (`end_if_dropped_unsent` in `new_pipe`): the
+    /// connection goes on.
     #[test]
     fn a_discovery_that_expires_before_it_is_sent_ends_the_connection_and_the_page_caller_gets_why()
     {
@@ -2937,6 +2931,68 @@ mod setup_lifecycle_tests_1914 {
             Some(Some(PipeClosed::DiscoveryExpired)),
             "a discovery that expired before it was sent ends the connection with its own reason; \
              the handler wrote {:?}",
+            methods(&calls)
+        );
+        let got = page_rx.try_recv().map(|o| o.map(|r| r.map(|_| ())));
+        assert!(
+            matches!(
+                got,
+                Ok(Some(Err(CdpError::Pipe(PipeError::Closed(
+                    PipeClosed::DiscoveryExpired
+                )))))
+            ),
+            "the page caller gets why the connection ended, got {got:?}"
+        );
+    }
+
+    /// Codex R3 F1 on chromiumoxide#13. Discovery is dropped unsent and, in that same connection
+    /// poll, the next queued command (`Target.createTarget`) is written and its answer read:
+    /// Chrome answered between the write and the read. The handler used to learn of the dropped
+    /// discovery only in its sweep, after that answer was dispatched, and with no target announced
+    /// the answer reached `panic!("Created target not present")`. Now the connection ends the
+    /// moment it drops discovery, before it writes the next command or reads another frame. The
+    /// answer is on the pipe before the first poll, so it is there to be read in that poll; the
+    /// rig shows written calls only after a poll returns, so it cannot answer in between.
+    /// Mutation: do not mark discovery essential: the answer is dispatched and the handler panics,
+    /// which this test reports as its own failure.
+    #[test]
+    fn a_discovery_dropped_unsent_ends_the_connection_before_an_answer_read_in_the_same_poll() {
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        rig.clock.advance(budget + Duration::from_millis(1));
+        const CREATE: usize = 1914;
+        rig.handler.conn.set_next_call_id(CREATE);
+        let (page_tx, mut page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(rig.pipe.start(None)),
+            ))
+            .expect("queued");
+        // Chrome's answer to that createTarget, ready to be read the moment it is written.
+        rig.send(json!({ "id": CREATE, "result": { "targetId": TARGET } }));
+        let turned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rig.turn()));
+        let Ok(calls) = turned else {
+            panic!(
+                "an answer read in the poll that dropped discovery reached the handler, which \
+                 panicked"
+            );
+        };
+        assert_eq!(
+            rig.ended,
+            Some(Some(PipeClosed::DiscoveryExpired)),
+            "the connection ends with the dropped discovery's reason; the handler wrote {:?}",
+            methods(&calls)
+        );
+        assert!(
+            calls.is_empty(),
+            "nothing is written once discovery is dropped; the handler wrote {:?}",
             methods(&calls)
         );
         let got = page_rx.try_recv().map(|o| o.map(|r| r.map(|_| ())));
