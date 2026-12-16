@@ -141,6 +141,10 @@ pub enum PipeClosed {
     /// announced, so no page could be set up.
     #[error("Chrome refused target discovery")]
     DiscoveryRefused,
+    /// Target discovery, the connection's first command, ran out of time before any byte of it
+    /// was written: as with a refusal, no target would ever be announced.
+    #[error("target discovery expired before it was sent")]
+    DiscoveryExpired,
     /// Reading failed.
     #[error("read failed: {0}")]
     Read(std::io::ErrorKind),

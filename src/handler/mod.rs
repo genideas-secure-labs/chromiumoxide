@@ -171,17 +171,23 @@ pub struct Handler {
     /// chromiumoxide#13).
     #[cfg(feature = "pipe-transport")]
     discovery: Option<CallId>,
-    /// Chrome refused target discovery: the pipe ends once that answer has been handled. Without
-    /// discovery no target is ever announced, so a page could never be set up, and an answer to
-    /// `Target.createTarget` naming a target no event announced reached
-    /// `panic!("Created target not present")` (codex R1 F1 on chromiumoxide#13).
+    /// Target discovery failed — Chrome refused it (codex R1 F1 on chromiumoxide#13), or it ran
+    /// out of time before any byte of it was written (codex R2 F2): the pipe ends for that reason
+    /// at the end of the step that learned it. Without discovery no target is ever announced, so
+    /// a page could never be set up, and an answer to `Target.createTarget` naming a target no
+    /// event announced reached `panic!("Created target not present")`.
     #[cfg(feature = "pipe-transport")]
-    discovery_refused: bool,
+    discovery_failed: Option<crate::error::PipeClosed>,
     /// A target's teardown requests the pipe refused at admission (its queue was full), kept as
     /// they were and sent again once there is room (spr#2024 F13): a failed page's
     /// `Target.closeTarget`, so the tab a caller gave up on is not left open, and a failed
     /// re-attach's `Target.detachFromTarget`, so its session is not left alive in Chrome.
     refused_teardowns: Vec<(TargetId, CdpRequest)>,
+    /// The browser-session detach of a page forgotten after Chrome refused its close (codex R2
+    /// F1 on chromiumoxide#13), kept when the pipe refused it at admission and sent once there is
+    /// room. Unlike `refused_teardowns`, its target's record is already gone, so it is sent
+    /// without asking the target; one per forgotten page, sent once.
+    forgotten_detaches: Vec<(TargetId, CdpRequest)>,
 }
 
 impl Handler {
@@ -247,6 +253,7 @@ impl Handler {
             conn,
             evict_command_timeout: PeriodicJob::new(config.request_timeout),
             refused_teardowns: Vec::new(),
+            forgotten_detaches: Vec::new(),
             next_navigation_id: 0,
             config,
             event_listeners: Default::default(),
@@ -258,7 +265,7 @@ impl Handler {
             #[cfg(feature = "pipe-transport")]
             discovery: None,
             #[cfg(feature = "pipe-transport")]
-            discovery_refused: false,
+            discovery_failed: None,
         }
     }
 
@@ -449,7 +456,7 @@ impl Handler {
                     message = %err.message,
                     "Chrome refused target discovery; the pipe connection ends"
                 );
-                self.discovery_refused = true;
+                self.discovery_failed = Some(crate::error::PipeClosed::DiscoveryRefused);
             }
             return;
         }
@@ -543,8 +550,11 @@ impl Handler {
                     // so a retry only keeps the page's callers waiting one round trip longer.
                     // Forgetting it drops its page channel, so every caller still waiting on the
                     // page gets an error now. A tab Chrome kept open is Chrome's; `fetch_targets`
-                    // adopts it again as a new target. The WebSocket path keeps its behaviour from
-                    // before the pipe.
+                    // adopts it again as a new target. Chrome kept the page's session with the
+                    // tab, and nothing else would end it (a `Session` has no cleanup of its own),
+                    // so each forget-and-re-adopt would leave one more live session on that tab:
+                    // it is detached on the browser's session, once, as the record goes (codex
+                    // R2 F1). The WebSocket path keeps its behaviour from before the pipe.
                     #[cfg(feature = "pipe-transport")]
                     if self.is_pipe()
                         && method == CloseTargetParams::IDENTIFIER
@@ -561,7 +571,14 @@ impl Handler {
                                 "Chrome refused to close a page whose initialization failed; the \
                                  target is forgotten"
                             );
+                            let session = self
+                                .targets
+                                .get(&target_id)
+                                .and_then(|t| t.session_id().cloned());
                             self.forget_target(&target_id);
+                            if let Some(session) = session {
+                                self.detach_forgotten(target_id, session);
+                            }
                             return;
                         }
                     }
@@ -661,7 +678,7 @@ impl Handler {
     /// it with an error (review R2 F4; until screen-play-rs#2154 that error also ended a pipe for
     /// every caller). Whether any was sent.
     fn retry_refused_teardowns(&mut self, now: Instant) -> bool {
-        if self.refused_teardowns.is_empty() {
+        if self.refused_teardowns.is_empty() && self.forgotten_detaches.is_empty() {
             return false;
         }
         let close = CloseTargetParams::IDENTIFIER;
@@ -686,6 +703,13 @@ impl Handler {
             match self.submit_internal_command(target_id.clone(), req.clone(), None, now, ctx) {
                 Ok(()) => sent = true,
                 Err(_) => self.refused_teardowns.push((target_id, req)),
+            }
+        }
+        for (target_id, req) in std::mem::take(&mut self.forgotten_detaches) {
+            let ctx = self.setup_ctx();
+            match self.submit_internal_command(target_id.clone(), req.clone(), None, now, ctx) {
+                Ok(()) => sent = true,
+                Err(_) => self.forgotten_detaches.push((target_id, req)),
             }
         }
         sent
@@ -1190,6 +1214,29 @@ impl Handler {
         }
     }
 
+    /// End `session`, the session of a page just forgotten, on the browser's own session, under
+    /// the setup budget. Refused at admission, it is kept and sent once there is room
+    /// (`retry_refused_teardowns`); its answer, success or refusal, ends it either way.
+    #[cfg(feature = "pipe-transport")]
+    fn detach_forgotten(&mut self, target_id: TargetId, session: SessionId) {
+        let params = crate::cdp::browser_protocol::target::DetachFromTargetParams::builder()
+            .session_id(session)
+            .build();
+        let req = CdpRequest {
+            method: params.identifier(),
+            session_id: None,
+            params: serde_json::to_value(params).unwrap(),
+        };
+        let now = self.clock_now();
+        let ctx = self.setup_ctx();
+        if self
+            .submit_internal_command(target_id.clone(), req.clone(), None, now, ctx)
+            .is_err()
+        {
+            self.forgotten_detaches.push((target_id, req));
+        }
+    }
+
     /// House keeping of commands
     ///
     /// Remove all commands where `now` > `timestamp of command starting point +
@@ -1333,6 +1380,14 @@ impl Handler {
     fn sweep_pipe(&mut self, now: Instant) -> bool {
         let mut marked = false;
         for call in self.conn.take_retired() {
+            // Discovery has no pending command; dropped unsent, the connection would go on with
+            // discovery never enabled (codex R2 F2 on chromiumoxide#13).
+            if self.discovery == Some(call) {
+                self.discovery = None;
+                self.discovery_failed = Some(crate::error::PipeClosed::DiscoveryExpired);
+                marked = true;
+                continue;
+            }
             if let Some((req, _, _)) = self.pending_commands.remove(&call) {
                 self.fail_request(req, || CdpError::Timeout);
                 marked = true;
@@ -1360,6 +1415,23 @@ impl Handler {
             marked = true;
         }
         marked
+    }
+
+    /// Target discovery failed (`discovery_failed`): end both endpoints and settle every waiter
+    /// with that reason, as the browser closing does. What the handler's poll returns then.
+    #[cfg(feature = "pipe-transport")]
+    fn end_if_discovery_failed(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Option<Poll<Option<Result<()>>>> {
+        let reason = self.discovery_failed.take()?;
+        let reason = self.conn.end_pipe(reason);
+        self.terminate(reason);
+        self.event_listeners_mut().poll(cx);
+        tracing::error!("pipe connection ended: {:?}", reason);
+        Some(Poll::Ready(Some(Err(CdpError::Pipe(
+            crate::error::PipeError::Closed(reason),
+        )))))
     }
 
     /// The pipe connection ended for `reason`: every waiter is settled now, exactly once —
@@ -1696,17 +1768,8 @@ impl Stream for Handler {
                     Ok(Message::Response(resp)) => {
                         pin.on_response(resp);
                         #[cfg(feature = "pipe-transport")]
-                        if pin.discovery_refused {
-                            // Ends both endpoints, then settles every waiter with this reason, as
-                            // the browser closing does below.
-                            let reason = pin
-                                .conn
-                                .end_pipe(crate::error::PipeClosed::DiscoveryRefused);
-                            pin.terminate(reason);
-                            pin.event_listeners_mut().poll(cx);
-                            return Poll::Ready(Some(Err(CdpError::Pipe(
-                                crate::error::PipeError::Closed(reason),
-                            ))));
+                        if let Some(end) = pin.end_if_discovery_failed(cx) {
+                            return end;
                         }
                         if pin.closing {
                             #[cfg(feature = "pipe-transport")]
@@ -1787,6 +1850,10 @@ impl Stream for Handler {
                 #[cfg(feature = "pipe-transport")]
                 if pin.sweep_pipe(now) {
                     done = false;
+                }
+                #[cfg(feature = "pipe-transport")]
+                if let Some(end) = pin.end_if_discovery_failed(cx) {
+                    return end;
                 }
                 if read_budget == 0 {
                     // Yielded with input possibly left: come back right away.
@@ -2838,14 +2905,63 @@ mod setup_lifecycle_tests_1914 {
         );
     }
 
+    /// Codex R2 F2 on chromiumoxide#13. Target discovery that runs out of time before any byte of
+    /// it was written ends the connection with its own reason, and a page asked for then gets that
+    /// reason. Before, the pipe dropped the call unsent and the handler went on with discovery
+    /// never enabled: the page's `Target.createTarget` went out, and an answer naming a target no
+    /// event announced reached `panic!("Created target not present")`.
+    /// Mutation: leave a retired discovery call unhandled.
+    #[test]
+    fn a_discovery_that_expires_before_it_is_sent_ends_the_connection_and_the_page_caller_gets_why()
+    {
+        let budget = Duration::from_secs(10);
+        let mut rig = Rig::new(HandlerConfig {
+            request_timeout: budget,
+            ..HandlerConfig::default()
+        });
+        // Discovery's lifecycle ends before the handler is first polled: no byte of it is written.
+        rig.clock.advance(budget + Duration::from_millis(1));
+        let (page_tx, mut page_rx) = oneshot_channel();
+        rig.tx
+            .try_send(HandlerMessage::WithContext(
+                Box::new(HandlerMessage::CreatePage(
+                    CreateTargetParams::new("about:blank"),
+                    page_tx,
+                )),
+                CallContext::of(rig.pipe.start(None)),
+            ))
+            .expect("queued");
+        let calls = rig.turn();
+        assert_eq!(
+            rig.ended,
+            Some(Some(PipeClosed::DiscoveryExpired)),
+            "a discovery that expired before it was sent ends the connection with its own reason; \
+             the handler wrote {:?}",
+            methods(&calls)
+        );
+        let got = page_rx.try_recv().map(|o| o.map(|r| r.map(|_| ())));
+        assert!(
+            matches!(
+                got,
+                Ok(Some(Err(CdpError::Pipe(PipeError::Closed(
+                    PipeClosed::DiscoveryExpired
+                )))))
+            ),
+            "the page caller gets why the connection ended, got {got:?}"
+        );
+    }
+
     /// Codex R1 F2 on chromiumoxide#13. Chrome refuses a page's first setup step, so the page is
     /// closed, and Chrome refuses that close too. The target used to stay closing for good: no
     /// `Target.targetDestroyed` came, and a closing page is no longer polled, so a handle given
     /// out before waited forever, and `get_page` gave out new handles that did the same. Now a
     /// closing page gives no handle, and once its close is refused the target is forgotten, so the
-    /// old handle's next call ends with an error. The connection is kept.
-    /// Mutations: give a closing page a handle (the second assertion fails); keep the target after
-    /// its close is refused (the last assertion fails).
+    /// old handle's next call ends with an error, and its session, which Chrome kept with the tab,
+    /// is detached once on the browser session (codex R2 F1). The connection is kept, and
+    /// discovery adopts the tab again as a page that sets up and serves its main frame.
+    /// Mutations: give a closing page a handle (the no-handle-while-closing assertion fails); keep
+    /// the target after its close is refused (the old-handle assertion fails); forget without
+    /// detaching (the detach-once assertion fails).
     #[test]
     fn a_failed_page_whose_close_is_refused_is_forgotten_and_its_handle_gets_an_error() {
         let mut rig = Rig::new(HandlerConfig {
@@ -2877,22 +2993,36 @@ mod setup_lifecycle_tests_1914 {
         );
 
         rig.refuse(&close, "Not allowed");
-        rig.turn();
+        let mut calls = rig.turn();
         assert_eq!(rig.ended, None, "the connection is kept");
         assert!(
             get_page(&mut rig).is_none(),
             "a forgotten page gives no handle"
         );
         let mut main = Box::pin(early.mainframe());
-        rig.turn();
+        calls.extend(rig.turn());
         let got = main.as_mut().now_or_never();
         assert!(
             matches!(got, Some(Err(_))),
             "the old handle's call ends with an error instead of waiting on a page nobody \
              polls; got {got:?}"
         );
+        let detaches = detaches_of(&calls, SESSION);
+        assert_eq!(
+            detaches.len(),
+            1,
+            "the forgotten page's session {SESSION} is ended once; the handler wrote {:?}",
+            methods(&calls)
+        );
+        assert!(
+            detaches[0].get("sessionId").is_none(),
+            "the detach goes on the browser session: {}",
+            detaches[0]
+        );
+        let detach = detaches[0].clone();
 
         // The tab Chrome kept open is adopted again by discovery, as a new target.
+        rig.reply(&detach, json!({}));
         let (fetch_tx, _fetch_rx) = oneshot_channel();
         rig.tx
             .try_send(HandlerMessage::WithContext(
@@ -2909,6 +3039,38 @@ mod setup_lifecycle_tests_1914 {
             attach["params"]["targetId"], TARGET,
             "discovery attaches the forgotten tab again"
         );
+
+        // ...and that new target sets up and serves its page.
+        const READOPTED: &str = "S-1914-3";
+        rig.attached_as(&attach, READOPTED);
+        initialize(&mut rig, READOPTED);
+        let page = get_page(&mut rig).expect("the re-adopted page gives a handle");
+        let mut main = Box::pin(page.mainframe());
+        rig.turn();
+        let got = main.as_mut().now_or_never();
+        assert!(
+            matches!(got, Some(Ok(Some(_)))),
+            "the re-adopted page answers with its main frame; got {got:?}"
+        );
+    }
+
+    /// Answer every setup step the handler writes until it writes no more: the frame tree with
+    /// `frame_tree()`, every other step with an empty result.
+    fn initialize(rig: &mut Rig, session: &str) {
+        for _ in 0..32 {
+            let calls = rig.turn();
+            if calls.is_empty() {
+                return;
+            }
+            for call in &calls {
+                if call["method"] == "Page.getFrameTree" {
+                    rig.reply(call, frame_tree());
+                } else {
+                    rig.reply(call, json!({}));
+                }
+            }
+        }
+        panic!("the setup on {session} did not finish");
     }
 
     /// Ask the handler for the page's handle; its answer, given in this turn.
