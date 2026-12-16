@@ -770,6 +770,14 @@ impl Target {
             // with `NotFound` (review F5).
             return None;
         }
+        // On a pipe, neither does a page whose initialization failed and that is being closed: it
+        // is no longer polled (`poll` returns before reading its page channel), so a handle to it
+        // would wait for answers that never come — for good if Chrome refuses the close (codex R1
+        // F2 on chromiumoxide#13). The WebSocket path keeps its behaviour from before the pipe.
+        #[cfg(feature = "pipe-transport")]
+        if self.pipe.is_some() && self.is_closing_page() {
+            return None;
+        }
         self.create_page();
         self.page.as_ref().map(|p| p.inner())
     }

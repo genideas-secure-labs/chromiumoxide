@@ -137,6 +137,14 @@ pub enum PipeClosed {
     /// A response answered no command awaiting one.
     #[error("unexpected response")]
     UnexpectedResponse,
+    /// Chrome refused target discovery, the connection's first command: no target would ever be
+    /// announced, so no page could be set up.
+    #[error("Chrome refused target discovery")]
+    DiscoveryRefused,
+    /// Target discovery, the connection's first command, ran out of time before any byte of it
+    /// was written: as with a refusal, no target would ever be announced.
+    #[error("target discovery expired before it was sent")]
+    DiscoveryExpired,
     /// Reading failed.
     #[error("read failed: {0}")]
     Read(std::io::ErrorKind),
@@ -154,10 +162,6 @@ pub enum PipeClosed {
     /// unknown.
     #[error("a sent command was cancelled; its effect is unknown")]
     ActiveCancelled,
-    /// The browser answered a command with a CDP error. The caller of that command gets the error;
-    /// the connection ends rather than guess what the browser did.
-    #[error("the browser answered a command with an error")]
-    ProtocolError,
 }
 
 impl From<Canceled> for CdpError {

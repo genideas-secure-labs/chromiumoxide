@@ -15,14 +15,21 @@
 //!   one was answered. Events flow in both directions of that: reading never waits for a write.
 //! * **Absolute deadlines, honest cancellation.** Each command carries the lifecycle its caller
 //!   stamped ([`crate::cmd::lifecycle`]). A queued command whose caller expired or stopped waiting
-//!   is dropped with zero bytes written and reported through [`Connection::take_retired`]. Once
+//!   is dropped with zero bytes written and reported through [`Connection::take_retired`]; one the
+//!   owner marked essential ([`Connection::end_if_dropped_unsent`]) ends the connection instead. Once
 //!   any byte of a command was written, its effect cannot be taken back: if its caller expires or
 //!   stops waiting before the answer, the connection ends ([`PipeClosed::ActiveExpired`],
 //!   [`PipeClosed::ActiveCancelled`]) instead of pretending nothing happened.
 //! * **Terminal, never silent.** End of stream, a truncated, empty, malformed or oversized frame,
-//!   a read, write or flush error, an answer to no command, or a CDP error answer ends the
-//!   connection: both endpoints are dropped, nothing more is admitted or written, and the stream
-//!   yields that reason once and then `None` for ever. Nothing is retried or replayed.
+//!   a read, write or flush error, or an answer to no command ends the connection: both endpoints
+//!   are dropped, nothing more is admitted or written, and the stream yields that reason once and
+//!   then `None` for ever. Nothing is retried or replayed.
+//! * **A CDP error answer is an answer** (screen-play-rs#2154). It answers the command on the
+//!   wire, so it goes to that command's caller as `CdpError::Chrome` and the connection goes on,
+//!   as on the WebSocket transport. Chrome answers this way on ordinary pages: `DOM.describeNode`
+//!   on the node 0 that `DOM.querySelector` returns for an absent selector ("Could not find node
+//!   with given id"), and a call that races a navigation ("Cannot find context with specified
+//!   id"). Ending the connection there killed the browser at the first missing element.
 //! * **One exception: an event this crate's types cannot read** (screen-play-rs#1735 C2, coord
 //!   11580/11583). Chrome renames event fields between releases (Chrome 157 sends
 //!   `clientSecurityState.localNetworkAccessRequestPolicy` where the generated type requires
@@ -155,10 +162,11 @@ pub(crate) struct PipeIo {
     scratch: Box<[u8]>,
     /// Commands dropped with zero bytes written, for the owner to settle.
     retired: Vec<CallId>,
+    /// A command the connection cannot go on without, and the reason it ends with the moment that
+    /// command is dropped unsent ([`Connection::end_if_dropped_unsent`]).
+    essential: Option<(CallId, PipeClosed)>,
     /// The next id to allocate; `None` once every id was used.
     next_id: Option<usize>,
-    /// A CDP error answer was delivered: end before anything else is written.
-    end_after_delivery: Option<PipeClosed>,
     timer: Option<(Instant, Sleep)>,
     state: State,
 }
@@ -189,8 +197,8 @@ impl PipeIo {
             rbuf: Vec::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             retired: Vec::new(),
+            essential: None,
             next_id: Some(0),
-            end_after_delivery: None,
             timer: None,
             state: State::Open,
         }
@@ -315,7 +323,23 @@ impl PipeIo {
                 Verdict::End(reason) => return Err(reason),
             }
         }
-        Ok(())
+        Self::essential_dropped(self.essential, &self.retired)
+    }
+
+    /// `Err` with its reason once the essential command is among those dropped unsent, checked
+    /// wherever a command is dropped: the connection then ends before any later command is
+    /// written or any frame read, so nothing that depends on that command reaches the owner
+    /// (codex R3 F1 on chromiumoxide#13). It takes the two fields it reads, not `&self`:
+    /// `poll_write` holds its writer, a mutable borrow of another field, across the call (codex
+    /// R4 F1 on chromiumoxide#13: a `&self` method there does not compile).
+    fn essential_dropped(
+        essential: Option<(CallId, PipeClosed)>,
+        retired: &[CallId],
+    ) -> Result<(), PipeClosed> {
+        match essential {
+            Some((id, reason)) if retired.contains(&id) => Err(reason),
+            _ => Ok(()),
+        }
     }
 
     /// Write and flush the command on the wire, taking the next from the queue when none is.
@@ -346,6 +370,7 @@ impl PipeIo {
                         let id = f.out.id;
                         self.in_flight = None;
                         self.retired.push(id);
+                        Self::essential_dropped(self.essential, &self.retired)?;
                         continue;
                     }
                     Verdict::End(reason) => return Err(reason),
@@ -455,10 +480,6 @@ impl PipeIo {
             State::Open => {}
         }
         self.settings.driver.register(cx.waker());
-        if let Some(reason) = self.end_after_delivery.take() {
-            self.end(reason);
-            return self.poll_next(cx);
-        }
         let mut skipped = 0;
         loop {
             if let Err(reason) = self.check_lifecycles() {
@@ -544,10 +565,8 @@ impl PipeIo {
                     return Err(PipeClosed::UnexpectedResponse);
                 }
                 self.in_flight = None;
+                // An error answer goes to its caller like any other answer (module docs).
                 tracing::trace!(id = %resp.id, error = resp.error.is_some(), "Received response");
-                if resp.error.is_some() {
-                    self.end_after_delivery = Some(PipeClosed::ProtocolError);
-                }
             }
             Message::Event(event) => {
                 tracing::trace!(method = %event.identifier(), "Received event");
@@ -604,20 +623,28 @@ impl<T: EventMessage> Connection<T> {
     }
 
     /// End a pipe connection now, for a reason of the handler's own (the browser was closed):
-    /// drop both endpoints and every command. A CDP error answer delivered just before, whose
-    /// ending is still pending, wins over `reason`; so does an end that already happened. Returns
-    /// the reason the connection ended with. On a WebSocket connection this does nothing.
+    /// drop both endpoints and every command. An end that already happened wins over `reason`.
+    /// Returns the reason the connection ended with. On a WebSocket connection this does nothing.
     pub(crate) fn end_pipe(&mut self, reason: PipeClosed) -> PipeClosed {
         match &mut self.io {
             Io::Pipe(pipe) => {
                 if let Some(ended) = pipe.closed_reason() {
                     return ended;
                 }
-                let reason = pipe.end_after_delivery.take().unwrap_or(reason);
                 pipe.end(reason);
                 reason
             }
             Io::Ws(_) => reason,
+        }
+    }
+
+    /// End the connection with `reason` the moment the command `id` is dropped unsent (zero bytes
+    /// written), before any later command is written or any frame read. For a command nothing
+    /// else works without: target discovery (codex R3 F1 on chromiumoxide#13). On a WebSocket
+    /// connection this does nothing.
+    pub(crate) fn end_if_dropped_unsent(&mut self, id: CallId, reason: PipeClosed) {
+        if let Io::Pipe(pipe) = &mut self.io {
+            pipe.essential = Some((id, reason));
         }
     }
 
