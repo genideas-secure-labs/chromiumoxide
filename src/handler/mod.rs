@@ -3045,7 +3045,13 @@ mod setup_lifecycle_tests_1914 {
         rig.attached_as(&attach, READOPTED);
         initialize(&mut rig, READOPTED);
         let page = get_page(&mut rig).expect("the re-adopted page gives a handle");
+        // `mainframe()` puts its request on the page channel when it is first polled: poll it
+        // once so the handler has the request, then let the handler answer it.
         let mut main = Box::pin(page.mainframe());
+        assert!(
+            main.as_mut().now_or_never().is_none(),
+            "the main-frame request waits for the handler"
+        );
         rig.turn();
         let got = main.as_mut().now_or_never();
         assert!(
