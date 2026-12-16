@@ -137,6 +137,10 @@ pub enum PipeClosed {
     /// A response answered no command awaiting one.
     #[error("unexpected response")]
     UnexpectedResponse,
+    /// Chrome refused target discovery, the connection's first command: no target would ever be
+    /// announced, so no page could be set up.
+    #[error("Chrome refused target discovery")]
+    DiscoveryRefused,
     /// Reading failed.
     #[error("read failed: {0}")]
     Read(std::io::ErrorKind),
