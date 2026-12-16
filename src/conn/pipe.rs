@@ -323,16 +323,21 @@ impl PipeIo {
                 Verdict::End(reason) => return Err(reason),
             }
         }
-        self.essential_dropped()
+        Self::essential_dropped(self.essential, &self.retired)
     }
 
     /// `Err` with its reason once the essential command is among those dropped unsent, checked
     /// wherever a command is dropped: the connection then ends before any later command is
     /// written or any frame read, so nothing that depends on that command reaches the owner
-    /// (codex R3 F1 on chromiumoxide#13).
-    fn essential_dropped(&self) -> Result<(), PipeClosed> {
-        match self.essential {
-            Some((id, reason)) if self.retired.contains(&id) => Err(reason),
+    /// (codex R3 F1 on chromiumoxide#13). It takes the two fields it reads, not `&self`:
+    /// `poll_write` holds its writer, a mutable borrow of another field, across the call (codex
+    /// R4 F1 on chromiumoxide#13: a `&self` method there does not compile).
+    fn essential_dropped(
+        essential: Option<(CallId, PipeClosed)>,
+        retired: &[CallId],
+    ) -> Result<(), PipeClosed> {
+        match essential {
+            Some((id, reason)) if retired.contains(&id) => Err(reason),
             _ => Ok(()),
         }
     }
@@ -365,7 +370,7 @@ impl PipeIo {
                         let id = f.out.id;
                         self.in_flight = None;
                         self.retired.push(id);
-                        self.essential_dropped()?;
+                        Self::essential_dropped(self.essential, &self.retired)?;
                         continue;
                     }
                     Verdict::End(reason) => return Err(reason),

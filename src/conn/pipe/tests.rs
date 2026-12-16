@@ -1033,3 +1033,64 @@ async fn a_deadline_between_ready_writes_stops_the_frame() {
         );
     }
 }
+
+/// The essential command dropped unsent inside the write loop, not by `check_lifecycles`, also
+/// ends the connection before the command behind it is written. That is the second of the two
+/// places the transport drops a command unsent (codex R4 on chromiumoxide#13). `poll_write` is
+/// called directly, so `check_lifecycles` cannot drop the command first: its deadline passes
+/// between admission and the write.
+#[test]
+fn an_essential_command_dropped_in_the_write_loop_ends_before_the_next_is_written() {
+    const BUDGET: Duration = Duration::from_millis(100);
+    let log = WriterLog::default();
+    let writer = TripWriter {
+        log: log.clone(),
+        first: usize::MAX,
+        trip: None,
+    };
+    let clock = ManualClock::new();
+    let driver: DriverWaker = Arc::new(AtomicWaker::new());
+    let (_peer, conn_r) = duplex(1 << 20);
+    let mut io = super::PipeIo::new(conn_r, writer, settings(&clock, &driver));
+    let ctx = |budget: Duration| {
+        CallContext::of(CommandLifecycle::new(clock.now() + budget, driver.clone()))
+    };
+    let essential = io
+        .admit(
+            "Target.setDiscoverTargets".to_string().into(),
+            None,
+            json!({ "discover": true }),
+            ctx(BUDGET),
+        )
+        .unwrap();
+    io.essential = Some((essential, PipeClosed::DiscoveryExpired));
+    let behind = io
+        .admit(
+            "Target.createTarget".to_string().into(),
+            None,
+            json!({ "url": "about:blank" }),
+            ctx(Duration::from_millis(LONG)),
+        )
+        .unwrap();
+    clock.advance(BUDGET + Duration::from_millis(1));
+
+    let mut cx = Context::from_waker(noop_waker_ref());
+    assert_eq!(
+        io.poll_write(&mut cx),
+        Err(PipeClosed::DiscoveryExpired),
+        "the essential command dropped in the write loop ends the connection with its reason"
+    );
+    assert_eq!(
+        io.retired,
+        vec![essential],
+        "it was dropped unsent, inside the write loop"
+    );
+    assert!(
+        log.bytes.lock().unwrap().is_empty(),
+        "nothing behind it was written"
+    );
+    assert!(
+        io.queue.iter().any(|out| out.id == behind),
+        "the command behind it is still queued, unwritten"
+    );
+}
