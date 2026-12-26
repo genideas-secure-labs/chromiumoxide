@@ -1,3 +1,5 @@
+mod surrogate;
+
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -176,7 +178,11 @@ impl<T: EventMessage + Unpin> Stream for Connection<T> {
         // read from the ws
         match ready!(pin.ws().poll_next_unpin(cx)) {
             Some(Ok(WsMessage::Text(text))) => {
-                let ready = match serde_json::from_str::<Message<T>>(&text) {
+                let ready = match serde_json::from_str::<Message<T>>(&text).or_else(|err| {
+                    surrogate::failure(text.as_bytes())
+                        .map(Message::Response)
+                        .ok_or(err)
+                }) {
                     Ok(msg) => {
                         // Call id or event method only: results and event params can carry page
                         // content and secrets.

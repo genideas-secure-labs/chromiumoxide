@@ -30,18 +30,22 @@
 //!   on the node 0 that `DOM.querySelector` returns for an absent selector ("Could not find node
 //!   with given id"), and a call that races a navigation ("Cannot find context with specified
 //!   id"). Ending the connection there killed the browser at the first missing element.
-//! * **One exception: an event this crate's types cannot read** (screen-play-rs#1735 C2, coord
+//! * **An event this crate's types cannot read** (screen-play-rs#1735 C2, coord
 //!   11580/11583). Chrome renames event fields between releases (Chrome 157 sends
 //!   `clientSecurityState.localNetworkAccessRequestPolicy` where the generated type requires
 //!   `privateNetworkRequestPolicy`, on an ordinary favicon fetch), so closing on such a frame
 //!   ended every owned session on ordinary pages. A frame that is a valid JSON object with a
 //!   string `method` and **no `id` key** but fails the typed parse is skipped and logged (method
 //!   name, size and parse position only), and reading goes on, as the WebSocket transport does.
-//!   Everything else that fails to parse still ends the connection: invalid JSON, a non-object, a
+//!   Other parse failures except the result below end the connection. This includes invalid
+//!   JSON, a non-object, a
 //!   missing or non-string `method`, and any frame with an `id` key, `"id": null` included (it may
 //!   be the answer to the command on the wire, and dropping it would leave that command
 //!   unanswered). A skipped event never touches the command on the wire: it does not answer it,
 //!   clear it, or move its deadline.
+//! * **Unpaired UTF-16 in a result** (screen-play-rs#2364). A well-formed response
+//!   envelope with this decoding failure becomes an error answer. The same ID and
+//!   write-completion checks apply as for an answer sent by Chrome.
 //!
 //! Diagnostics name methods, ids and sizes only, never payloads.
 
@@ -524,7 +528,11 @@ impl PipeIo {
     /// Parse a frame and account for an answer. `Ok(None)`: an event these types cannot read,
     /// skipped (module docs).
     fn deliver<T: EventMessage>(&mut self, frame: &[u8]) -> Result<Option<Message<T>>, PipeClosed> {
-        let msg = match serde_json::from_slice::<Message<T>>(frame) {
+        let msg = match serde_json::from_slice::<Message<T>>(frame).or_else(|err| {
+            super::surrogate::failure(frame)
+                .map(Message::Response)
+                .ok_or(err)
+        }) {
             Ok(msg) => msg,
             Err(err) => {
                 // Never the frame, and not serde's message either: it can quote what it rejected.

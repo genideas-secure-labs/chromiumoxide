@@ -1094,3 +1094,64 @@ fn an_essential_command_dropped_in_the_write_loop_ends_before_the_next_is_writte
         "the command behind it is still queued, unwritten"
     );
 }
+
+fn surrogate_answer(id: CallId) -> Vec<u8> {
+    let mut bytes =
+        format!(r#"{{"id":{},"result":{{"value":"\uD800"}}}}"#, id_json(id)).into_bytes();
+    bytes.push(0);
+    bytes
+}
+
+#[tokio::test]
+async fn a_surrogate_result_fails_one_command_and_allows_the_next() {
+    let mut w = wire(1 << 20);
+    let a = w
+        .submit("Runtime.evaluate", json!({"expression":"A"}))
+        .unwrap();
+    let b = w
+        .submit("Runtime.evaluate", json!({"expression":"B"}))
+        .unwrap();
+    pump(&mut w.conn);
+    assert_eq!(read_available(&mut w.to_peer).0.last(), Some(&0));
+    w.peer_write(&surrogate_answer(a)).await;
+    let p = pump(&mut w.conn);
+    assert!(p.errs.is_empty() && !p.ended);
+    let [Message::Response(response)] = p.msgs.as_slice() else {
+        panic!("expected an answer")
+    };
+    assert_eq!(response.id, a);
+    assert!(
+        response
+            .error
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("surrogate")
+    );
+    assert_eq!(read_available(&mut w.to_peer).0.last(), Some(&0));
+    w.peer_write(&frame(&json!({"id":id_json(b),"result":{}})))
+        .await;
+    let p = pump(&mut w.conn);
+    assert!(p.errs.is_empty() && !p.ended);
+    assert_eq!(
+        p.msgs.iter().filter_map(response_id).collect::<Vec<_>>(),
+        vec![b]
+    );
+}
+
+#[tokio::test]
+async fn a_surrogate_result_cannot_answer_a_queued_command() {
+    let mut w = wire(1 << 20);
+    w.submit("Runtime.evaluate", json!({"expression":"A"}))
+        .unwrap();
+    let b = w
+        .submit("Runtime.evaluate", json!({"expression":"B"}))
+        .unwrap();
+    pump(&mut w.conn);
+    w.peer_write(&surrogate_answer(b)).await;
+    let errs = pump_until_end(&mut w.conn);
+    assert_eq!(
+        errs.iter().map(closed).collect::<Vec<_>>(),
+        vec![Some(PipeClosed::UnexpectedResponse)]
+    );
+}
