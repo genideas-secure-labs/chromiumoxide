@@ -15,7 +15,10 @@
 //!   is flushed, one queued `Page.handleJavaScriptDialog` may pass the others in its own slot.
 //!   The browser processes it while the renderer waits for the dialog. Frames never interleave.
 //!   If the original command answers first, ordinary commands resume once the dialog frame is
-//!   flushed, even while its answer is pending. A second dialog answer waits for the first.
+//!   flushed, even while its answer is pending. A second dialog answer waits for the first, and
+//!   so do the ordinary commands queued behind that second one: the queue keeps its order. The
+//!   limit on held commands applies to a dialog answer too, so it is refused when the queue is
+//!   full, and the command it would have freed then runs into its own deadline.
 //!   Events flow in both directions of that: reading never waits for a write.
 //! * **Absolute deadlines, honest cancellation.** Each command carries the lifecycle its caller
 //!   stamped ([`crate::cmd::lifecycle`]). A queued command whose caller expired or stopped waiting
