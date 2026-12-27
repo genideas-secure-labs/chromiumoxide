@@ -1,6 +1,8 @@
 //! JavaScript strings can contain an unpaired UTF-16 code unit. Chrome
 //! escapes it in JSON, but Rust strings cannot represent it. Fail only
 //! the matching command, without printing or silently changing its value.
+//! Without this fallback a pipe response ends the connection as malformed; a WebSocket response
+//! stays unanswered until request eviction (up to roughly 60 s with the default 30 s sweep).
 use chromiumoxide_types::{CallId, Error, Response};
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -36,7 +38,10 @@ pub(super) fn failure(frame: &[u8]) -> Option<Response> {
         result: None,
         error: Some(Error {
             code: -32000,
-            message: "CDP result contains an unpaired UTF-16 surrogate".into(),
+            message: "The script ran in the page, but its result contains half of a character pair \
+                      (an unpaired UTF-16 surrogate, such as a cut emoji), so it could not be read. \
+                      Cut at another place or use toWellFormed()."
+                .into(),
         }),
     })
 }
@@ -55,6 +60,12 @@ mod tests {
             assert!(response.result.is_none());
             let message = response.error.unwrap().message;
             assert!(message.contains("surrogate"));
+            assert!(message.contains("script ran in the page"));
+            assert!(message.contains("half of a character pair"));
+            assert!(message.contains("emoji"));
+            assert!(message.contains("could not be read"));
+            assert!(message.contains("Cut at another place"));
+            assert!(message.contains("toWellFormed()"));
             assert!(!message.contains("secret"));
         }
     }
@@ -75,5 +86,23 @@ mod tests {
         ] {
             assert!(failure(text.as_bytes()).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn preserves_a_unicode_escape_with_a_different_parse_failure() {
+        // IgnoredAny can validate this syntax, but Value exceeds serde_json's recursion limit.
+        let text = format!(
+            r#"{{"id":1,"result":{}"\u0041"{}}}"#,
+            "[".repeat(129),
+            "]".repeat(129),
+        );
+        assert!(serde_json::from_str::<Envelope>(&text).is_ok());
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&text)
+                .unwrap_err()
+                .to_string()
+                .starts_with("recursion limit exceeded")
+        );
+        assert!(failure(text.as_bytes()).is_none());
     }
 }

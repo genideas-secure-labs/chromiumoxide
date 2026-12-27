@@ -37,19 +37,19 @@
 //!   ended every owned session on ordinary pages. A frame that is a valid JSON object with a
 //!   string `method` and **no `id` key** but fails the typed parse is skipped and logged (method
 //!   name, size and parse position only), and reading goes on, as the WebSocket transport does.
-//!   Other parse failures except the result below end the connection. This includes invalid
-//!   JSON, a non-object, a
-//!   missing or non-string `method`, and any frame with an `id` key, `"id": null` included (it may
-//!   be the answer to the command on the wire, and dropping it would leave that command
-//!   unanswered). A skipped event never touches the command on the wire: it does not answer it,
-//!   clear it, or move its deadline.
+//!   Event data containing an unpaired UTF-16 surrogate is skipped this way too. A skipped event
+//!   never touches the command on the wire: it does not answer it, clear it, or move its deadline.
 //! * **Unpaired UTF-16 in a result** (screen-play-rs#2364). A well-formed response
 //!   envelope with this decoding failure becomes an error answer. The same ID and
 //!   write-completion checks apply as for an answer sent by Chrome.
+//! * **Other parse failures end the connection.** This includes invalid JSON, a non-object,
+//!   duplicate top-level keys, a missing, non-string or unreadable `method`, and any unreadable
+//!   frame with an `id` key, `"id": null` included (it may be the answer to the command on the wire,
+//!   and dropping it would leave that command unanswered).
 //!
 //! Diagnostics name methods, ids and sizes only, never payloads.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::pin::Pin;
@@ -59,6 +59,7 @@ use std::time::{Duration, Instant};
 
 use chromiumoxide_cdp::cdp::browser_protocol::target::SessionId;
 use chromiumoxide_types::{CallId, EventMessage, Message, MethodCall, MethodId};
+use serde::de::{self, IgnoredAny, MapAccess, Visitor};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::cmd::lifecycle::{CallContext, CommandLifecycle, DriverWaker, LifecycleClock, Sleep};
@@ -588,17 +589,38 @@ impl PipeIo {
 /// valid JSON object with a string `method` and no `id` key at all (`"id": null` counts as an id).
 /// `None` for anything else, which ends the connection.
 fn unreadable_event_method(frame: &[u8]) -> Option<String> {
-    let serde_json::Value::Object(obj) = serde_json::from_slice::<serde_json::Value>(frame).ok()?
-    else {
-        return None;
-    };
-    if obj.contains_key("id") {
-        return None;
+    struct EventMethod;
+
+    impl<'de> Visitor<'de> for EventMethod {
+        type Value = String;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an event object with a string method and no id")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<String, M::Error> {
+            let mut keys = HashSet::new();
+            let mut method = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "id" || !keys.insert(key.clone()) {
+                    return Err(de::Error::custom("id or duplicate event key"));
+                }
+                if key == "method" {
+                    method = Some(map.next_value::<String>()?);
+                } else {
+                    // Validate syntax without converting page text into Rust strings.
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            method.ok_or_else(|| de::Error::missing_field("method"))
+        }
     }
-    match obj.get("method") {
-        Some(serde_json::Value::String(method)) => Some(method.clone()),
-        _ => None,
-    }
+
+    let text = std::str::from_utf8(frame).ok()?;
+    let mut json = serde_json::Deserializer::from_str(text);
+    let method = de::Deserializer::deserialize_map(&mut json, EventMethod).ok()?;
+    json.end().ok()?;
+    Some(method)
 }
 
 impl<T: EventMessage + Unpin> Connection<T> {

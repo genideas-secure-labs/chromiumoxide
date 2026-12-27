@@ -35,8 +35,8 @@ const PAGE_TARGET: &str = "PAGE-TARGET-1";
 const PAGE_SESSION: &str = "PAGE-SESSION-1";
 const PAGE_FRAME: &str = "PAGE-FRAME-1";
 
-/// How long a test waits for something that should happen at once. Far below the crate's 30 s
-/// request timeout, which is what every one of these behaviours used to wait out.
+/// How long a test waits for something that should happen at once. Far below the default 30 s
+/// request budget (WebSocket eviction can take another sweep).
 const PROMPT: Duration = Duration::from_secs(5);
 
 /// What the peer was told to do, and what it saw.
@@ -61,6 +61,7 @@ struct PeerState {
 
 enum Control {
     Send(Value),
+    SendRaw(String),
     Close,
 }
 
@@ -112,6 +113,11 @@ impl Peer {
                                 return;
                             }
                         }
+                        Some(Control::SendRaw(text)) => {
+                            if ws.send(WsMessage::Text(text.into())).await.is_err() {
+                                return;
+                            }
+                        }
                         Some(Control::Close) => {
                             let _ = ws.close(None).await;
                             // Keep reading until the client's side of the closing handshake.
@@ -133,6 +139,12 @@ impl Peer {
 
     fn send(&self, msg: Value) {
         self.control.send(Control::Send(msg)).expect("peer running");
+    }
+
+    fn send_raw(&self, text: String) {
+        self.control
+            .send(Control::SendRaw(text))
+            .expect("peer running");
     }
 
     fn close(&self) {
@@ -774,6 +786,56 @@ async fn a_command_unanswered_on_a_quiet_connection_times_out() {
         "{:?}",
         start.elapsed()
     );
+}
+
+/// A surrogate result on WebSocket fails its own call promptly; the page and connection remain
+/// usable. Without the response fallback the frame is unreadable and the call waits for timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_surrogate_result_fails_one_websocket_call_and_allows_the_next() {
+    let peer = Peer::start(|s| {
+        s.withheld
+            .push(("Runtime.evaluate".into(), PAGE_SESSION.into()));
+    })
+    .await;
+    let (_browser, page, _task, _stop) = attach(&peer).await;
+    let (got, ()) = tokio::join!(
+        async {
+            tokio::time::timeout(
+                PROMPT,
+                page.execute(
+                    chromiumoxide_cdp::cdp::js_protocol::runtime::EvaluateParams::new(
+                        "'😀'.slice(0, 1)",
+                    ),
+                ),
+            )
+            .await
+            .expect("the surrogate result left its call waiting")
+        },
+        async {
+            let call = peer.wait_call("Runtime.evaluate", Some(PAGE_SESSION)).await;
+            peer.send_raw(format!(
+                r#"{{"id":{},"result":{{"result":{{"type":"string","value":"secret\ud83d"}}}},"sessionId":"{PAGE_SESSION}"}}"#,
+                call["id"],
+            ));
+        }
+    );
+    match got {
+        Err(CdpError::Chrome(err)) => {
+            assert_eq!(err.code, -32000);
+            assert!(err.message.contains("surrogate"), "{err}");
+            assert!(!err.message.contains("secret"));
+        }
+        other => panic!(
+            "expected the surrogate error, got {:?}",
+            other.map(|r| r.result)
+        ),
+    }
+
+    let next = tokio::time::timeout(PROMPT, page.execute(GetFrameTreeParams::default()))
+        .await
+        .expect("the next call was left waiting")
+        .expect("the next call succeeds");
+    assert_eq!(next.result.frame_tree.frame.id.as_ref(), PAGE_FRAME);
 }
 
 /// Detach the page's session without destroying the target, as a peer that ends a lent tab's

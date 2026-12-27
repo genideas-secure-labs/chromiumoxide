@@ -417,6 +417,14 @@ async fn eof_and_invalid_frame_settle_pending_once() {
             PipeClosed::Malformed,
         ),
         (
+            "invalid UTF-8 in event data",
+            Some(
+                b"{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"value\":\"\xff\"}}\0"
+                    .to_vec(),
+            ),
+            PipeClosed::Malformed,
+        ),
+        (
             "raw NUL boundary",
             Some(b"\0".to_vec()),
             PipeClosed::Malformed,
@@ -1100,6 +1108,68 @@ fn surrogate_answer(id: CallId) -> Vec<u8> {
         format!(r#"{{"id":{},"result":{{"value":"\uD800"}}}}"#, id_json(id)).into_bytes();
     bytes.push(0);
     bytes
+}
+
+#[tokio::test]
+async fn a_surrogate_console_event_is_skipped_and_the_answer_still_arrives() {
+    let mut w = wire(1 << 20);
+    let id = w
+        .submit("Runtime.evaluate", json!({"expression":"A"}))
+        .unwrap();
+    pump(&mut w.conn);
+    assert_eq!(read_available(&mut w.to_peer).0.last(), Some(&0));
+    w.peer_write(
+        br#"{"method":"Runtime.consoleAPICalled","params":{"type":"log","args":[{"type":"string","value":"\ud83d"}],"executionContextId":1,"timestamp":1}}"#,
+    )
+    .await;
+    w.peer_write(&[0]).await;
+    let p = pump(&mut w.conn);
+    assert!(p.errs.is_empty() && !p.ended, "{:?}", p.errs);
+    assert!(p.msgs.is_empty(), "the console event was skipped");
+    assert_eq!(
+        w.conn.admitted_len(),
+        1,
+        "the event did not answer the command"
+    );
+
+    w.peer_write(&frame(&json!({"id":id_json(id),"result":{}})))
+        .await;
+    let p = pump(&mut w.conn);
+    assert!(p.errs.is_empty() && !p.ended, "{:?}", p.errs);
+    assert_eq!(
+        p.msgs.iter().filter_map(response_id).collect::<Vec<_>>(),
+        vec![id]
+    );
+}
+
+#[tokio::test]
+async fn invalid_event_envelopes_with_surrogates_still_end_the_pipe() {
+    for text in [
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"}"#,
+        r#"["Runtime.consoleAPICalled", "\ud83d"]"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"},"id":null}"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"},"id":"1"}"#,
+        r#"{"params":{"value":"\ud83d"}}"#,
+        r#"{"method":null,"params":{"value":"\ud83d"}}"#,
+        r#"{"method":5,"params":{"value":"\ud83d"}}"#,
+        r#"{"method":"Runtime.\ud83d","params":{}}"#,
+        r#"{"method":"Runtime.consoleAPICalled","method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"}}"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{},"params":{"value":"\ud83d"}}"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"},"extra":1,"extra":2}"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d\uZZZZ"}}"#,
+        r#"{"method":"Runtime.consoleAPICalled","params":{"value":"\ud83d"}} false"#,
+    ] {
+        let mut w = wire(1 << 20);
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(0);
+        w.peer_write(&bytes).await;
+        let errs = pump_until_end(&mut w.conn);
+        assert_eq!(
+            errs.iter().map(closed).collect::<Vec<_>>(),
+            vec![Some(PipeClosed::Malformed)],
+            "{text}",
+        );
+    }
 }
 
 #[tokio::test]
