@@ -699,19 +699,21 @@ struct WriterLog {
     bytes: Arc<Mutex<Vec<u8>>>,
     dropped: Arc<AtomicBool>,
     flushes: Arc<AtomicUsize>,
+    limit: Arc<AtomicUsize>,
+    flush_ready: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Flush {
     PendingThenErr,
     AlwaysPending,
+    Controlled,
 }
 
 /// A writer that accepts `chunk` bytes per call up to `limit`, and flushes as told.
 struct ScriptedWriter {
     log: WriterLog,
     chunk: usize,
-    limit: usize,
     flush: Flush,
 }
 
@@ -722,7 +724,11 @@ impl AsyncWrite for ScriptedWriter {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let mut bytes = self.log.bytes.lock().unwrap();
-        let room = self.limit.saturating_sub(bytes.len());
+        let room = self
+            .log
+            .limit
+            .load(Ordering::SeqCst)
+            .saturating_sub(bytes.len());
         if room == 0 {
             return Poll::Pending;
         }
@@ -740,6 +746,8 @@ impl AsyncWrite for ScriptedWriter {
             }
             Flush::PendingThenErr => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
             Flush::AlwaysPending => Poll::Pending,
+            Flush::Controlled if self.log.flush_ready.load(Ordering::SeqCst) => Poll::Ready(Ok(())),
+            Flush::Controlled => Poll::Pending,
         }
     }
 
@@ -760,11 +768,13 @@ fn scripted(
     limit: usize,
     flush: Flush,
 ) -> (Conn, WriterLog, DuplexStream, ManualClock, DriverWaker) {
-    let log = WriterLog::default();
+    let log = WriterLog {
+        limit: Arc::new(AtomicUsize::new(limit)),
+        ..WriterLog::default()
+    };
     let writer = ScriptedWriter {
         log: log.clone(),
         chunk,
-        limit,
         flush,
     };
     let (peer, conn_r) = duplex(1 << 20);
@@ -1224,4 +1234,535 @@ async fn a_surrogate_result_cannot_answer_a_queued_command() {
         errs.iter().map(closed).collect::<Vec<_>>(),
         vec![Some(PipeClosed::UnexpectedResponse)]
     );
+}
+
+// screen-play-rs#1995: a dialog answer is the only command allowed past a waiting command.
+const DIALOG: &str = "Page.handleJavaScriptDialog";
+
+fn sent_ids(bytes: &[u8]) -> Vec<CallId> {
+    assert_eq!(bytes.last(), Some(&0), "only complete, delimited frames");
+    bytes
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| {
+            let call: Value = serde_json::from_slice(f).expect("frames do not interleave");
+            serde_json::from_value(call["id"].clone()).unwrap()
+        })
+        .collect()
+}
+
+fn replies(p: Pumped, ids: &[CallId]) {
+    assert!(p.errs.is_empty() && !p.ended, "{:?}", p.errs);
+    assert_eq!(
+        p.msgs.iter().filter_map(response_id).collect::<Vec<_>>(),
+        ids
+    );
+}
+
+fn submit_lifecycle(conn: &mut Conn, method: &str, lc: Arc<CommandLifecycle>) -> CallId {
+    conn.submit_command_with(
+        method.to_string().into(),
+        None,
+        json!({}),
+        CallContext::of(lc),
+    )
+    .unwrap()
+}
+
+fn io_mut(conn: &mut Conn) -> &mut super::PipeIo {
+    match &mut conn.io {
+        super::Io::Pipe(io) => io,
+        _ => panic!("pipe expected"),
+    }
+}
+
+#[tokio::test]
+async fn dialog_answer_overtakes_and_both_replies_complete() {
+    for method in [
+        "Runtime.evaluate",
+        "Input.dispatchMouseEvent",
+        "Page.navigate",
+    ] {
+        for error in [false, true] {
+            let mut w = wire(1 << 20);
+            let a = w.submit(method, json!({})).unwrap();
+            replies(pump(&mut w.conn), &[]);
+            assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![a]);
+            let dialog_caller = w.lifecycle(LONG);
+            let d = w
+                .submit_with(DIALOG, json!({"accept":true}), dialog_caller.clone())
+                .unwrap();
+            replies(pump(&mut w.conn), &[]);
+            assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![d]);
+            let answer = if error {
+                json!({"id":d,"error":{"code":-32602,"message":"No dialog is showing"}})
+            } else {
+                json!({"id":d,"result":{}})
+            };
+            w.peer_write(&frame(&answer)).await;
+            let p = pump(&mut w.conn);
+            let [Message::Response(response)] = p.msgs.as_slice() else {
+                panic!("one dialog answer expected")
+            };
+            assert_eq!(response.error.is_some(), error);
+            replies(p, &[d]);
+            assert_eq!(w.conn.admitted_len(), 1);
+            // A completed command's caller may leave without affecting the remaining slot.
+            dialog_caller.cancel();
+            w.peer_write(&frame(&json!({"id":a,"result":{}}))).await;
+            replies(pump(&mut w.conn), &[a]);
+            assert_eq!(w.conn.admitted_len(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_dialog_overtakes_and_ordinary_order_stays() {
+    let mut w = wire(1 << 20);
+    let a = w.submit("Runtime.evaluate", json!({})).unwrap();
+    let b = w.submit("Page.navigate", json!({})).unwrap();
+    let c = w
+        .submit("Page.handleJavaScriptDialogExtra", json!({}))
+        .unwrap();
+    let d = w.submit(DIALOG, json!({})).unwrap();
+    let e = w.submit("Input.dispatchMouseEvent", json!({})).unwrap();
+    replies(pump(&mut w.conn), &[]);
+    assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![a, d]);
+    w.peer_write(&frame(&json!({"id":d,"result":{}}))).await;
+    replies(pump(&mut w.conn), &[d]);
+    assert!(read_available(&mut w.to_peer).0.is_empty());
+    for (id, next) in [(a, Some(b)), (b, Some(c)), (c, Some(e)), (e, None)] {
+        w.peer_write(&frame(&json!({"id":id,"result":{}}))).await;
+        replies(pump(&mut w.conn), &[id]);
+        let out = read_available(&mut w.to_peer).0;
+        if let Some(next) = next {
+            assert_eq!(sent_ids(&out), vec![next]);
+        } else {
+            assert!(out.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn dialog_waits_for_original_frame_and_flush() {
+    let (mut conn, log, _peer, clock, driver) = scripted(7, 1, Flush::Controlled);
+    let lc = || CommandLifecycle::new(clock.now() + Duration::from_millis(LONG), driver.clone());
+    let a = submit_lifecycle(&mut conn, "Runtime.evaluate", lc());
+    let d = submit_lifecycle(&mut conn, DIALOG, lc());
+    replies(pump(&mut conn), &[]);
+    assert_eq!(conn.active_written().unwrap().0, 1);
+    assert!(conn.pipe_io().dialog_in_flight.is_none());
+    log.limit.store(usize::MAX, Ordering::SeqCst);
+    replies(pump(&mut conn), &[]);
+    assert!(matches!(
+        conn.pipe_io().in_flight.as_ref().unwrap().phase,
+        super::Phase::Flushing
+    ));
+    assert!(conn.pipe_io().dialog_in_flight.is_none());
+    assert_eq!(sent_ids(&log.bytes.lock().unwrap()), vec![a]);
+    log.flush_ready.store(true, Ordering::SeqCst);
+    replies(pump(&mut conn), &[]);
+    assert_eq!(sent_ids(&log.bytes.lock().unwrap()), vec![a, d]);
+}
+
+#[tokio::test]
+async fn second_dialog_waits_for_first_in_either_reply_order() {
+    for original_first in [false, true] {
+        let mut w = wire(1 << 20);
+        let a = w.submit("Runtime.evaluate", json!({})).unwrap();
+        let d = w.submit(DIALOG, json!({})).unwrap();
+        let second = w.submit(DIALOG, json!({})).unwrap();
+        replies(pump(&mut w.conn), &[]);
+        assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![a, d]);
+        let first_reply = if original_first { a } else { d };
+        w.peer_write(&frame(&json!({"id":first_reply,"result":{}})))
+            .await;
+        replies(pump(&mut w.conn), &[first_reply]);
+        let out = read_available(&mut w.to_peer).0;
+        if original_first {
+            assert!(
+                out.is_empty(),
+                "the second dialog waits even after the original answers"
+            );
+        } else {
+            assert_eq!(sent_ids(&out), vec![second]);
+        }
+        let other = if original_first { d } else { a };
+        w.peer_write(&frame(&json!({"id":other,"result":{}}))).await;
+        replies(pump(&mut w.conn), &[other]);
+        let out = read_available(&mut w.to_peer).0;
+        if original_first {
+            assert_eq!(sent_ids(&out), vec![second]);
+        } else {
+            assert!(out.is_empty());
+        }
+        w.peer_write(&frame(&json!({"id":second,"result":{}})))
+            .await;
+        replies(pump(&mut w.conn), &[second]);
+        assert_eq!(w.conn.admitted_len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_in_the_ordinary_slot_also_blocks_a_second_dialog() {
+    let mut w = wire(1 << 20);
+    let first = w.submit(DIALOG, json!({})).unwrap();
+    let second = w.submit(DIALOG, json!({})).unwrap();
+    replies(pump(&mut w.conn), &[]);
+    assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![first]);
+    w.peer_write(&frame(&json!({"id":first,"result":{}}))).await;
+    replies(pump(&mut w.conn), &[first]);
+    assert_eq!(sent_ids(&read_available(&mut w.to_peer).0), vec![second]);
+}
+
+#[tokio::test]
+async fn original_reply_during_each_dialog_phase_preserves_frames() {
+    for phase in ["writing", "flushing", "awaiting"] {
+        let (mut conn, log, mut peer, clock, driver) = scripted(7, usize::MAX, Flush::Controlled);
+        log.flush_ready.store(true, Ordering::SeqCst);
+        let lc =
+            || CommandLifecycle::new(clock.now() + Duration::from_millis(LONG), driver.clone());
+        let a = submit_lifecycle(&mut conn, "Runtime.evaluate", lc());
+        replies(pump(&mut conn), &[]);
+        let base = log.bytes.lock().unwrap().len();
+        if phase == "writing" {
+            log.limit.store(base + 1, Ordering::SeqCst);
+        }
+        log.flush_ready.store(phase == "awaiting", Ordering::SeqCst);
+        let d = submit_lifecycle(&mut conn, DIALOG, lc());
+        let b = submit_lifecycle(&mut conn, "Page.navigate", lc());
+        replies(pump(&mut conn), &[]);
+        let f = conn.pipe_io().dialog_in_flight.as_ref().unwrap();
+        assert!(match phase {
+            "writing" => matches!(f.phase, super::Phase::Writing(1)),
+            "flushing" => matches!(f.phase, super::Phase::Flushing),
+            _ => matches!(f.phase, super::Phase::Awaiting),
+        });
+        if phase != "awaiting" {
+            assert_eq!(
+                conn.active_written(),
+                Some((f.written(), f.out.bytes.len()))
+            );
+        }
+        peer.write_all(&frame(&json!({"id":a,"result":{}})))
+            .await
+            .unwrap();
+        replies(pump(&mut conn), &[a]);
+        assert!(conn.pipe_io().in_flight.is_none() || phase == "awaiting");
+        if phase != "awaiting" {
+            assert_eq!(conn.pipe_io().queue.len(), 1, "ordinary frame stays queued");
+        }
+        log.limit.store(usize::MAX, Ordering::SeqCst);
+        log.flush_ready.store(true, Ordering::SeqCst);
+        replies(pump(&mut conn), &[]);
+        assert_eq!(sent_ids(&log.bytes.lock().unwrap()), vec![a, d, b]);
+        assert!(
+            conn.pipe_io().dialog_in_flight.is_some(),
+            "ordinary work resumed before its reply"
+        );
+        for id in [d, b] {
+            peer.write_all(&frame(&json!({"id":id,"result":{}})))
+                .await
+                .unwrap();
+            replies(pump(&mut conn), &[id]);
+        }
+        assert_eq!(conn.admitted_len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn both_callers_cancel_or_expire_in_every_phase() {
+    for dialog in [false, true] {
+        for phase in ["queued", "zero", "partial", "flushing", "awaiting"] {
+            for cancel in [false, true] {
+                let (mut conn, log, _peer, clock, driver) =
+                    scripted(7, usize::MAX, Flush::Controlled);
+                log.flush_ready.store(true, Ordering::SeqCst);
+                let short =
+                    CommandLifecycle::new(clock.now() + Duration::from_millis(100), driver.clone());
+                let long = CommandLifecycle::new(
+                    clock.now() + Duration::from_millis(LONG),
+                    driver.clone(),
+                );
+                let a = submit_lifecycle(
+                    &mut conn,
+                    "Runtime.evaluate",
+                    if dialog { long.clone() } else { short.clone() },
+                );
+                if dialog {
+                    replies(pump(&mut conn), &[]);
+                }
+                let base = log.bytes.lock().unwrap().len();
+                if phase == "zero" || phase == "partial" {
+                    log.limit
+                        .store(base + usize::from(phase == "partial"), Ordering::SeqCst);
+                }
+                if phase == "flushing" {
+                    log.flush_ready.store(false, Ordering::SeqCst);
+                }
+                let d =
+                    submit_lifecycle(&mut conn, DIALOG, if dialog { short.clone() } else { long });
+                if phase != "queued" {
+                    replies(pump(&mut conn), &[]);
+                    let slot = if dialog {
+                        &conn.pipe_io().dialog_in_flight
+                    } else {
+                        &conn.pipe_io().in_flight
+                    };
+                    let f = slot.as_ref().unwrap();
+                    assert!(match phase {
+                        "zero" => matches!(f.phase, super::Phase::Writing(0)),
+                        "partial" => matches!(f.phase, super::Phase::Writing(1)),
+                        "flushing" => matches!(f.phase, super::Phase::Flushing),
+                        _ => matches!(f.phase, super::Phase::Awaiting),
+                    });
+                    assert_eq!(conn.pipe_io().timer.as_ref().unwrap().0, short.deadline());
+                }
+                let written = log.bytes.lock().unwrap().clone();
+                if cancel {
+                    short.cancel();
+                } else {
+                    clock.advance(Duration::from_millis(101));
+                    short.cancel(); // An expired caller also cancelling still reports expiry.
+                }
+                let p = pump(&mut conn);
+                if phase == "queued" || phase == "zero" {
+                    replies(p, &[]);
+                    assert_eq!(conn.take_retired(), vec![if dialog { d } else { a }]);
+                    assert!(
+                        conn.take_retired().is_empty(),
+                        "retirement is reported once"
+                    );
+                    assert_eq!(conn.admitted_len(), 1);
+                } else {
+                    let reason = if cancel {
+                        PipeClosed::ActiveCancelled
+                    } else {
+                        PipeClosed::ActiveExpired
+                    };
+                    assert!(p.ended);
+                    assert_eq!(
+                        p.errs.iter().map(closed).collect::<Vec<_>>(),
+                        vec![Some(reason)]
+                    );
+                    assert_eq!(
+                        *log.bytes.lock().unwrap(),
+                        written,
+                        "no bytes after cancellation or expiry"
+                    );
+                    assert!(log.dropped.load(Ordering::SeqCst));
+                    assert_eq!(conn.admitted_len(), 0);
+                    assert!(conn.take_retired().is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_essential_unsent_dialog_ends_in_both_lifecycle_checks() {
+    for direct in [false, true] {
+        let (mut conn, log, mut peer, clock, driver) = scripted(7, usize::MAX, Flush::Controlled);
+        log.flush_ready.store(true, Ordering::SeqCst);
+        let lc =
+            || CommandLifecycle::new(clock.now() + Duration::from_millis(LONG), driver.clone());
+        let a = submit_lifecycle(&mut conn, "Runtime.evaluate", lc());
+        replies(pump(&mut conn), &[]);
+        let base = log.bytes.lock().unwrap().len();
+        log.limit.store(base, Ordering::SeqCst);
+        let caller = lc();
+        let d = submit_lifecycle(&mut conn, DIALOG, caller.clone());
+        replies(pump(&mut conn), &[]);
+        assert!(matches!(
+            conn.pipe_io().dialog_in_flight.as_ref().unwrap().phase,
+            super::Phase::Writing(0)
+        ));
+        conn.end_if_dropped_unsent(d, PipeClosed::DiscoveryExpired);
+        peer.write_all(&frame(&json!({"id":a,"result":{}})))
+            .await
+            .unwrap();
+        caller.cancel();
+        if direct {
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert_eq!(
+                io_mut(&mut conn).poll_write(&mut cx),
+                Err(PipeClosed::DiscoveryExpired)
+            );
+        } else {
+            let p = pump(&mut conn);
+            assert!(
+                p.msgs.is_empty() && p.ended,
+                "no reply is read after the essential command is lost"
+            );
+            assert_eq!(
+                p.errs.iter().map(closed).collect::<Vec<_>>(),
+                vec![Some(PipeClosed::DiscoveryExpired)]
+            );
+        }
+        assert_eq!(conn.take_retired(), vec![d]);
+        assert_eq!(log.bytes.lock().unwrap().len(), base);
+    }
+}
+
+#[tokio::test]
+async fn dialog_checks_lifecycle_between_ready_writes_and_flush() {
+    for (first, cancel, original) in [1, usize::MAX].into_iter().flat_map(|first| {
+        [false, true].into_iter().flat_map(move |cancel| {
+            [false, true]
+                .into_iter()
+                .map(move |original| (first, cancel, original))
+        })
+    }) {
+        let mut w = wire(1 << 20);
+        let lc = w.lifecycle(100);
+        let primary = if original {
+            lc.clone()
+        } else {
+            w.lifecycle(LONG)
+        };
+        w.submit_with("Runtime.evaluate", json!({}), primary)
+            .unwrap();
+        replies(pump(&mut w.conn), &[]);
+        let dialog = if original {
+            w.lifecycle(LONG)
+        } else {
+            lc.clone()
+        };
+        w.submit_with(DIALOG, json!({}), dialog).unwrap();
+        let clock = w.clock.clone();
+        let log = WriterLog::default();
+        io_mut(&mut w.conn).writer = Some(Box::new(TripWriter {
+            log: log.clone(),
+            first,
+            trip: Some(Box::new(move || {
+                if cancel {
+                    lc.cancel();
+                } else {
+                    clock.advance(Duration::from_millis(101));
+                }
+            })),
+        }));
+        let p = pump(&mut w.conn);
+        assert!(p.ended);
+        assert_eq!(
+            p.errs.iter().map(closed).collect::<Vec<_>>(),
+            vec![Some(if cancel {
+                PipeClosed::ActiveCancelled
+            } else {
+                PipeClosed::ActiveExpired
+            })]
+        );
+        let bytes = log.bytes.lock().unwrap();
+        if first == 1 {
+            assert_eq!(bytes.len(), 1);
+        } else {
+            assert_eq!(bytes.last(), Some(&0));
+        }
+        assert_eq!(log.flushes.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn two_slots_still_reject_unknown_queued_and_partial_reply_ids() {
+    for kind in ["unknown", "queued", "partial"] {
+        let (mut conn, log, mut peer, clock, driver) = scripted(7, usize::MAX, Flush::Controlled);
+        log.flush_ready.store(true, Ordering::SeqCst);
+        let lc =
+            || CommandLifecycle::new(clock.now() + Duration::from_millis(LONG), driver.clone());
+        submit_lifecycle(&mut conn, "Runtime.evaluate", lc());
+        replies(pump(&mut conn), &[]);
+        if kind == "partial" {
+            log.limit
+                .store(log.bytes.lock().unwrap().len() + 1, Ordering::SeqCst);
+        }
+        let d = submit_lifecycle(&mut conn, DIALOG, lc());
+        let queued = submit_lifecycle(&mut conn, "Page.navigate", lc());
+        replies(pump(&mut conn), &[]);
+        let id = match kind {
+            "partial" => d,
+            "queued" => queued,
+            _ => CallId::new(999),
+        };
+        peer.write_all(&frame(&json!({"id":id,"result":{}})))
+            .await
+            .unwrap();
+        let p = pump(&mut conn);
+        assert!(p.ended);
+        assert_eq!(
+            p.errs.iter().map(closed).collect::<Vec<_>>(),
+            vec![Some(PipeClosed::UnexpectedResponse)]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dialog_reply_may_overtake_its_flush() {
+    let (mut conn, log, mut peer, clock, driver) = scripted(7, usize::MAX, Flush::Controlled);
+    log.flush_ready.store(true, Ordering::SeqCst);
+    let lc = || CommandLifecycle::new(clock.now() + Duration::from_millis(LONG), driver.clone());
+    let a = submit_lifecycle(&mut conn, "Runtime.evaluate", lc());
+    replies(pump(&mut conn), &[]);
+    log.flush_ready.store(false, Ordering::SeqCst);
+    let d = submit_lifecycle(&mut conn, DIALOG, lc());
+    replies(pump(&mut conn), &[]);
+    assert!(matches!(
+        conn.pipe_io().dialog_in_flight.as_ref().unwrap().phase,
+        super::Phase::Flushing
+    ));
+    peer.write_all(&frame(&json!({"id":d,"result":{}})))
+        .await
+        .unwrap();
+    replies(pump(&mut conn), &[d]);
+    assert!(conn.pipe_io().dialog_in_flight.is_none());
+    peer.write_all(&frame(&json!({"id":a,"result":{}})))
+        .await
+        .unwrap();
+    replies(pump(&mut conn), &[a]);
+}
+
+#[tokio::test]
+async fn admission_debug_and_end_include_both_slots() {
+    for peer_eof in [false, true] {
+        let mut w = wire(1 << 20);
+        w.submit("Runtime.evaluate", json!({})).unwrap();
+        let d = w.submit(DIALOG, json!({})).unwrap();
+        replies(pump(&mut w.conn), &[]);
+        assert!(
+            format!("{:?}", w.conn.pipe_io()).contains(&format!("dialog_in_flight: {:?}", Some(d)))
+        );
+        for _ in 2..MAX_ADMITTED {
+            w.submit("Page.navigate", json!({})).unwrap();
+        }
+        assert_eq!(w.conn.admitted_len(), MAX_ADMITTED);
+        assert!(matches!(
+            w.submit(DIALOG, json!({})),
+            Err(CdpError::Pipe(PipeError::QueueFull(MAX_ADMITTED)))
+        ));
+        assert!(w.conn.take_retired().is_empty());
+        if peer_eof {
+            w.from_peer = None;
+        } else {
+            assert_eq!(w.conn.end_pipe(PipeClosed::Eof), PipeClosed::Eof);
+        }
+        let p = pump(&mut w.conn);
+        assert!(p.ended && p.msgs.is_empty());
+        assert_eq!(
+            p.errs.iter().map(closed).collect::<Vec<_>>(),
+            vec![Some(PipeClosed::Eof)]
+        );
+        let io = w.conn.pipe_io();
+        assert!(io.in_flight.is_none() && io.dialog_in_flight.is_none());
+        assert!(io.reader.is_none() && io.writer.is_none() && io.timer.is_none());
+        assert_eq!(w.conn.admitted_len(), 0);
+        assert!(
+            w.conn.take_retired().is_empty(),
+            "sent commands are not retired unsent"
+        );
+        assert!(read_available(&mut w.to_peer).1);
+        assert!(
+            pump(&mut w.conn).errs.is_empty(),
+            "the end is reported once"
+        );
+        assert!(w.submit(DIALOG, json!({})).is_err());
+    }
 }

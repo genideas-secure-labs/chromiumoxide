@@ -10,9 +10,13 @@
 //! * **Bounded.** A frame is at most [`MAX_FRAME_BYTES`] (without its NUL) in both directions;
 //!   an outgoing frame over it is refused before a byte is written, an incoming one is refused
 //!   before the buffer holding it grows past the limit. At most [`MAX_ADMITTED`] commands are held
-//!   (the one awaiting its answer plus the queued); the next is refused at admission.
-//! * **One command on the wire at a time.** The next command is written only after the previous
-//!   one was answered. Events flow in both directions of that: reading never waits for a write.
+//!   (both commands on the wire plus the queued); the next is refused at admission.
+//! * **One command on the wire, except a dialog answer** (screen-play-rs#1995). Once the command
+//!   is flushed, one queued `Page.handleJavaScriptDialog` may pass the others in its own slot.
+//!   The browser processes it while the renderer waits for the dialog. Frames never interleave.
+//!   If the original command answers first, ordinary commands resume once the dialog frame is
+//!   flushed, even while its answer is pending. A second dialog answer waits for the first.
+//!   Events flow in both directions of that: reading never waits for a write.
 //! * **Absolute deadlines, honest cancellation.** Each command carries the lifecycle its caller
 //!   stamped ([`crate::cmd::lifecycle`]). A queued command whose caller expired or stopped waiting
 //!   is dropped with zero bytes written and reported through [`Connection::take_retired`]; one the
@@ -24,7 +28,7 @@
 //!   a read, write or flush error, or an answer to no command ends the connection: both endpoints
 //!   are dropped, nothing more is admitted or written, and the stream yields that reason once and
 //!   then `None` for ever. Nothing is retried or replayed.
-//! * **A CDP error answer is an answer** (screen-play-rs#2154). It answers the command on the
+//! * **A CDP error answer is an answer** (screen-play-rs#2154). It answers its command on the
 //!   wire, so it goes to that command's caller as `CdpError::Chrome` and the connection goes on,
 //!   as on the WebSocket transport. Chrome answers this way on ordinary pages: `DOM.describeNode`
 //!   on the node 0 that `DOM.querySelector` returns for an absent selector ("Could not find node
@@ -69,7 +73,7 @@ use crate::error::{PipeClosed, PipeError, Result};
 /// The largest frame, excluding its NUL delimiter, a pipe connection sends or accepts.
 pub const MAX_FRAME_BYTES: usize = 1 << 20;
 
-/// The most commands a pipe connection holds at once: the one awaiting its answer plus the queued.
+/// The most commands a pipe connection holds at once, including both slots and the queue.
 pub const MAX_ADMITTED: usize = 128;
 
 /// How much is read from the pipe at once.
@@ -79,6 +83,8 @@ const READ_CHUNK: usize = 64 * 1024;
 /// that is always ready with them cannot keep the task from the handler's sweeps and every other
 /// task on its thread (review R4 F1). The same number as the handler's per-pass read budget.
 const MAX_SKIPPED_PER_POLL: usize = 64;
+
+const DIALOG_ANSWER: &str = "Page.handleJavaScriptDialog";
 
 /// What a pipe connection is built with.
 #[derive(Debug, Clone)]
@@ -162,6 +168,7 @@ pub(crate) struct PipeIo {
     settings: PipeSettings,
     queue: VecDeque<Outgoing>,
     in_flight: Option<InFlight>,
+    dialog_in_flight: Option<InFlight>,
     /// Incoming bytes not yet delivered: complete frames, then at most one partial frame.
     rbuf: Vec<u8>,
     scratch: Box<[u8]>,
@@ -181,6 +188,10 @@ impl fmt::Debug for PipeIo {
         f.debug_struct("PipeIo")
             .field("queued", &self.queue.len())
             .field("in_flight", &self.in_flight.as_ref().map(|f| f.out.id))
+            .field(
+                "dialog_in_flight",
+                &self.dialog_in_flight.as_ref().map(|f| f.out.id),
+            )
             .field("buffered", &self.rbuf.len())
             .field("open", &matches!(self.state, State::Open))
             .finish()
@@ -199,6 +210,7 @@ impl PipeIo {
             settings,
             queue: VecDeque::new(),
             in_flight: None,
+            dialog_in_flight: None,
             rbuf: Vec::new(),
             scratch: vec![0u8; READ_CHUNK].into_boxed_slice(),
             retired: Vec::new(),
@@ -210,7 +222,9 @@ impl PipeIo {
     }
 
     fn admitted(&self) -> usize {
-        self.queue.len() + usize::from(self.in_flight.is_some())
+        self.queue.len()
+            + usize::from(self.in_flight.is_some())
+            + usize::from(self.dialog_in_flight.is_some())
     }
 
     fn closed_reason(&self) -> Option<PipeClosed> {
@@ -284,7 +298,7 @@ impl PipeIo {
         if !matches!(self.state, State::Open) {
             return;
         }
-        if let Some(f) = &self.in_flight {
+        for f in self.in_flight.iter().chain(self.dialog_in_flight.iter()) {
             tracing::debug!(
                 target: "chromiumoxide::conn::pipe",
                 method = %f.out.method,
@@ -293,20 +307,22 @@ impl PipeIo {
                 %reason,
                 "pipe connection ends with a command on the wire"
             );
-        } else {
+        }
+        if self.in_flight.is_none() && self.dialog_in_flight.is_none() {
             tracing::debug!(target: "chromiumoxide::conn::pipe", %reason, "pipe connection ends");
         }
         self.reader = None;
         self.writer = None;
         self.queue.clear();
         self.in_flight = None;
+        self.dialog_in_flight = None;
         self.rbuf = Vec::new();
         self.timer = None;
         self.state = State::Ending(reason);
     }
 
     /// Drop queued commands whose caller is gone or late (zero bytes written), and end the
-    /// connection if the command on the wire is.
+    /// connection if either command on the wire is.
     fn check_lifecycles(&mut self) -> Result<(), PipeClosed> {
         let now = self.settings.clock.now();
         let retired = &mut self.retired;
@@ -317,15 +333,16 @@ impl PipeIo {
             }
             live
         });
-        if let Some(f) = &self.in_flight {
-            match f.verdict(now) {
-                Verdict::Live => {}
-                Verdict::Unsent => {
-                    let id = f.out.id;
-                    self.in_flight = None;
-                    self.retired.push(id);
+        for slot in
+            std::iter::once(&mut self.in_flight).chain(std::iter::once(&mut self.dialog_in_flight))
+        {
+            match slot.as_ref().map(|f| f.verdict(now)) {
+                None | Some(Verdict::Live) => {}
+                Some(Verdict::Unsent) => {
+                    let f = slot.take().expect("unsent command");
+                    self.retired.push(f.out.id);
                 }
-                Verdict::End(reason) => return Err(reason),
+                Some(Verdict::End(reason)) => return Err(reason),
             }
         }
         Self::essential_dropped(self.essential, &self.retired)
@@ -347,39 +364,82 @@ impl PipeIo {
         }
     }
 
-    /// Write and flush the command on the wire, taking the next from the queue when none is.
+    /// Write and flush one frame at a time, allowing only a dialog answer past a waiting command.
     fn poll_write(&mut self, cx: &mut Context<'_>) -> Result<(), PipeClosed> {
         let Some(writer) = self.writer.as_mut() else {
             return Ok(());
         };
         loop {
-            if self.in_flight.is_none() {
+            if self
+                .in_flight
+                .as_ref()
+                .filter(|f| matches!(f.phase, Phase::Awaiting))
+                .filter(|f| f.out.method != DIALOG_ANSWER)
+                .filter(|_| self.dialog_in_flight.is_none())
+                .is_some()
+            {
+                if let Some(pos) = self
+                    .queue
+                    .iter()
+                    .position(|out| out.method == DIALOG_ANSWER)
+                {
+                    self.dialog_in_flight = self.queue.remove(pos).map(|out| InFlight {
+                        out,
+                        phase: Phase::Writing(0),
+                    });
+                }
+            }
+            let dialog_pending = self.dialog_in_flight.is_some();
+            // Finish a dialog frame before starting an ordinary one, even if the original
+            // command answered while this frame was still being written or flushed.
+            let (slot, other) = if self
+                .dialog_in_flight
+                .as_ref()
+                .filter(|f| !matches!(f.phase, Phase::Awaiting))
+                .is_some()
+            {
+                (&mut self.dialog_in_flight, &self.in_flight)
+            } else {
+                (&mut self.in_flight, &self.dialog_in_flight)
+            };
+            if let Some(Verdict::End(reason)) =
+                other.as_ref().map(|f| f.verdict(self.settings.clock.now()))
+            {
+                return Err(reason);
+            }
+            if slot.is_none() {
+                if dialog_pending
+                    && self
+                        .queue
+                        .front()
+                        .is_some_and(|out| out.method == DIALOG_ANSWER)
+                {
+                    return Ok(());
+                }
                 let Some(out) = self.queue.pop_front() else {
                     return Ok(());
                 };
                 tracing::trace!(method = %out.method, id = %out.id, "Sending");
-                self.in_flight = Some(InFlight {
+                *slot = Some(InFlight {
                     out,
                     phase: Phase::Writing(0),
                 });
             }
-            let f = self.in_flight.as_mut().expect("set above");
+            let f = slot.as_mut().expect("set above");
             // Before every write and flush, not once per pass: a writer can be ready again and
             // again while the deadline passes (or the caller leaves) between two of its calls,
             // and the rest of the frame, with its NUL, would then hand the browser a complete
             // command after its caller's deadline (codex R1 F1 on chromiumoxide#10).
-            if !matches!(f.phase, Phase::Awaiting) {
-                match f.verdict(self.settings.clock.now()) {
-                    Verdict::Live => {}
-                    Verdict::Unsent => {
-                        let id = f.out.id;
-                        self.in_flight = None;
-                        self.retired.push(id);
-                        Self::essential_dropped(self.essential, &self.retired)?;
-                        continue;
-                    }
-                    Verdict::End(reason) => return Err(reason),
+            match f.verdict(self.settings.clock.now()) {
+                Verdict::Live => {}
+                Verdict::Unsent => {
+                    let id = f.out.id;
+                    *slot = None;
+                    self.retired.push(id);
+                    Self::essential_dropped(self.essential, &self.retired)?;
+                    continue;
                 }
+                Verdict::End(reason) => return Err(reason),
             }
             match f.phase {
                 Phase::Writing(written) => {
@@ -456,6 +516,11 @@ impl PipeIo {
             .iter()
             .map(|o| o.lifecycle.deadline())
             .chain(self.in_flight.iter().map(|f| f.out.lifecycle.deadline()))
+            .chain(
+                self.dialog_in_flight
+                    .iter()
+                    .map(|f| f.out.lifecycle.deadline()),
+            )
             .min();
         let Some(deadline) = earliest else {
             self.timer = None;
@@ -563,17 +628,21 @@ impl PipeIo {
         };
         match &msg {
             Message::Response(resp) => {
-                // The answer to the command on the wire, once all its bytes are out (an answer
+                // The answer to either command on the wire, once all its bytes are out (an answer
                 // can overtake the flush that confirms them).
-                let answers = self
-                    .in_flight
-                    .as_ref()
-                    .is_some_and(|f| f.out.id == resp.id && f.written() == f.out.bytes.len());
-                if !answers {
+                let slot = std::iter::once(&mut self.in_flight)
+                    .chain(std::iter::once(&mut self.dialog_in_flight))
+                    .find(|slot| {
+                        slot.as_ref()
+                            .filter(|f| f.out.id == resp.id)
+                            .filter(|f| f.written() == f.out.bytes.len())
+                            .is_some()
+                    });
+                let Some(slot) = slot else {
                     tracing::debug!(id = %resp.id, "pipe answer to no command on the wire");
                     return Err(PipeClosed::UnexpectedResponse);
-                }
-                self.in_flight = None;
+                };
+                *slot = None;
                 // An error answer goes to its caller like any other answer (module docs).
                 tracing::trace!(id = %resp.id, error = resp.error.is_some(), "Received response");
             }
@@ -725,8 +794,11 @@ impl<T: EventMessage> Connection<T> {
     #[cfg(test)]
     pub(crate) fn active_written(&self) -> Option<(usize, usize)> {
         self.pipe_io()
-            .in_flight
+            .dialog_in_flight
             .as_ref()
+            .filter(|f| !matches!(f.phase, Phase::Awaiting))
+            .or(self.pipe_io().in_flight.as_ref())
+            .or(self.pipe_io().dialog_in_flight.as_ref())
             .map(|f| (f.written(), f.out.bytes.len()))
     }
 }
