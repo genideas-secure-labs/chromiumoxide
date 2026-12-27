@@ -38,9 +38,9 @@ pub(super) fn failure(frame: &[u8]) -> Option<Response> {
         result: None,
         error: Some(Error {
             code: -32000,
-            message: "The script ran in the page, but its result contains half of a character pair \
+            message: "The command ran, but its answer contains half of a character pair \
                       (an unpaired UTF-16 surrogate, such as a cut emoji), so it could not be read. \
-                      Cut at another place or use toWellFormed()."
+                      If it came from your script, cut at another place or use toWellFormed()."
                 .into(),
         }),
     })
@@ -60,11 +60,11 @@ mod tests {
             assert!(response.result.is_none());
             let message = response.error.unwrap().message;
             assert!(message.contains("surrogate"));
-            assert!(message.contains("script ran in the page"));
+            assert!(message.contains("The command ran"));
             assert!(message.contains("half of a character pair"));
             assert!(message.contains("emoji"));
             assert!(message.contains("could not be read"));
-            assert!(message.contains("Cut at another place"));
+            assert!(message.contains("cut at another place"));
             assert!(message.contains("toWellFormed()"));
             assert!(!message.contains("secret"));
         }

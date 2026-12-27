@@ -587,7 +587,9 @@ impl PipeIo {
 
 /// The method of a frame that failed the typed parse, when that frame is an event candidate: a
 /// valid JSON object with a string `method` and no `id` key at all (`"id": null` counts as an id).
-/// `None` for anything else, which ends the connection.
+/// `None` for anything else, which ends the connection. The data is checked for valid syntax only,
+/// so an event is skipped too when it holds half of a surrogate pair, is nested deeper than
+/// `serde_json` reads into values, or has a number out of range.
 fn unreadable_event_method(frame: &[u8]) -> Option<String> {
     struct EventMethod;
 
